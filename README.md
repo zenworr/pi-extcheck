@@ -3,7 +3,7 @@
 Finds out what a Pi extension costs before you live with it.
 
 ```sh
-pi-extcheck ./my-extension.ts                 # about 25 seconds
+pi-extcheck ./my-extension.ts                 # about 15 seconds
 pi-extcheck ./my-package --against ./old      # compare with an earlier version
 pi-extcheck ./my-extension.ts --bench huge    # timing in a 4.1 GB session, a few minutes
 ```
