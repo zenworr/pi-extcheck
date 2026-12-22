@@ -132,7 +132,7 @@ def work(t, phases):
     phases['startup'] = None
     t.until(lambda: b'XC-READY:128' in t.text(), 'Pi to start', 120)
     t.event('start')
-    t.rest(1.6)  # Extensions often defer work by a second.
+    t.rest(2.5)  # Extensions often preload something a second or two later. That isn't idle work.
     phases['startup'] = t.phase()
     t.rest(1.5)
     phases['idle'] = t.phase()

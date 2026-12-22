@@ -2,6 +2,7 @@
 // to driver.py over a socket. Unless the run is a benchmark, it also counts work Pi does.
 // It patches Pi internals. A missing one is an error, never a zero.
 import { AsyncLocalStorage } from "node:async_hooks";
+import child from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
@@ -24,8 +25,8 @@ function start() {
   const socket = net.connect(spec.socket);
   const send = (message: object) => socket.write(JSON.stringify(message) + "\n");
   const als = new AsyncLocalStorage<Active | string>();
-  const fresh = () => ({ ops: {} as Counts, handlers: {} as Record<string, { n: number; ms: number; max: number }>,
-    broken: [] as string[], errors: [] as string[], network: {} as Counts, footprint: 0, active: 0 });
+  const fresh = () => ({ ops: {} as Counts, cost: {} as Counts, handlers: {} as Record<string, { n: number; slow: number[] }>,
+    broken: [] as string[], errors: [] as string[], network: {} as Counts, programs: {} as Counts, parts: {} as Counts, footprint: 0, active: 0 });
   let row = fresh(), previous: string[] | undefined, previousRest = "";
   let turn = { scenario: "reply", requests: 0, tools: 0, failed: "" };
   const inventory = { loaded: [] as string[], events: [] as string[], commands: [] as string[], tools: [] as string[] };
@@ -57,12 +58,17 @@ function start() {
     return typeof context === "string" ? context : "pi";
   }
 
+  let depth = 0; // Only the outermost call is timed, it includes the others.
   function wrap(target: any, method: string, options: { gate?: (args: any[]) => string; size?: (result: any) => number } = {}) {
     const original = target?.[method];
     if (typeof original !== "function") throw Error(`unsupported Pi version: ${method} is missing`);
     target[method] = function (this: unknown, ...args: any[]) {
-      const gate = options.gate?.(args);
-      const result = gate ? als.run(gate, () => original.apply(this, args)) : original.apply(this, args);
+      const gate = options.gate?.(args), charge = !depth && row, from = performance.now() - overhead;
+      let result: any;
+      depth++;
+      try { result = gate ? als.run(gate, () => original.apply(this, args)) : original.apply(this, args); } finally { depth--; }
+      const ms = performance.now() - overhead - from;
+      if (charge && ms > 0.01) { const cause = gate ?? who(); charge.cost[cause] = (charge.cost[cause] ?? 0) + ms; }
       // A short part of the history costs nothing worth reporting.
       if ((options.size?.(result) ?? Infinity) >= 1_000) count(row.ops, `${method} <- ${gate ?? who()}`);
       return result;
@@ -114,6 +120,13 @@ function start() {
     const by = () => { const context = als.getStore(); return frame() ?? (typeof context === "object" ? context.extension : undefined); };
     const connect = net.Socket.prototype.connect as any;
     net.Socket.prototype.connect = function (this: any, ...args: any[]) { const at = by(); if (at) count(row.network, at); return connect.apply(this, args); };
+    const processes = child as any, { spawn } = processes.ChildProcess.prototype;
+    const launched = (file: unknown) => { const at = by(); if (at) count(row.programs, `${String(file).split("/").pop()} <- ${at}`); };
+    processes.ChildProcess.prototype.spawn = function (options: any) { launched(options?.file); return spawn.call(this, options); };
+    for (const m of ["spawnSync", "execFileSync", "execSync"]) {
+      const original = processes[m];
+      processes[m] = function (...args: any[]) { launched(String(args[0]).split(" ")[0]); return original.apply(this, args); };
+    }
     const fetch = globalThis.fetch;
     globalThis.fetch = (...args) => { const at = by(); if (at) count(row.network, at); return fetch(...args); };
     syncBuiltinESMExports();
@@ -130,13 +143,12 @@ function start() {
           const context: Active = { extension: extension.path, event, running: true };
           return als.run(context, () => {
             ran.add(event);
-            const entry = row.handlers[event] ??= { n: 0, ms: 0, max: 0 };
+            const entry = row.handlers[event] ??= { n: 0, slow: [] };
             entry.n++;
             const from = performance.now() - overhead;
             const done = () => {
               const ms = performance.now() - overhead - from;
-              entry.ms += ms;
-              entry.max = Math.max(entry.max, ms);
+              if (ms >= 100) entry.slow.push(ms);
               context.running = false;
             };
             let result: any;
@@ -200,6 +212,12 @@ function start() {
     const wire = messages.map(({ timestamp, usage, responseId, details, diagnostics, ...m }: any) => JSON.stringify(canonical(m)));
     const other = JSON.stringify(canonical(rest));
     row.footprint = Math.max(row.footprint, wire.filter((_: string, i: number) => messages[i].role === "system").join("").length + other.length);
+    // Where the prompt's size comes from, by section and tool.
+    const measure = (name: string, value: any) => { row.parts[name] = Math.max(row.parts[name] ?? 0, JSON.stringify(value)?.length ?? 0); };
+    for (const m of messages) if (m.role === "system") for (const [field, value] of Object.entries<any>(m)) {
+      if (value && typeof value === "object") for (const [key, part] of Object.entries<any>(value)) measure(part?.name ?? `${field}.${key}`, part);
+      else measure(field, value);
+    }
     if (previous) {
       // Replacing only the end of the previous request, such as a reminder, costs almost nothing.
       const at = previous.slice(0, -1).findIndex((m, i) => m !== wire[i]);

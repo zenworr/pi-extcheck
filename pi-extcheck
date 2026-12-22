@@ -31,7 +31,7 @@ WHEN = {
 }
 RELOADS = ('reload 1', 'reload 2', 'reload 3')
 # Longer than any sensible fixed limit an extension puts on its own reads would hide.
-SHORT, LONG = 2000, 16000
+SHORT, LONG, HUGE = 2000, 16000, 467000
 SIZES = {'normal': 0, 'big': 256, 'huge': 1800}
 # Differences below the larger of these aren't worth reporting: absolute, relative.
 TOLERANCE = {'startup': (10, .03), 'typing': (.3, .2), 'reply': (5, .05), 'tools': (10, .05), 'cpu': (60, .03), 'memory': (15, .02)}
@@ -94,9 +94,25 @@ def imported(entry):
     return found
 
 
+def published(name):
+    """Downloads a package without running its install scripts."""
+    if not re.fullmatch(r'(@[\w.-]+/)?[\w.-]+(@[\w.^~-]+)?', name):
+        die(f'{name} is not a package name')
+    place = Path(os.environ.get('XDG_CACHE_HOME') or HOME / '.cache') / 'pi-extcheck' / name.replace('/', '+')
+    place.mkdir(parents=True, exist_ok=True)
+    (place / 'package.json').write_text('{"private": true}')
+    print(f'Downloading {name}…', file=sys.stderr)
+    node = Path(PI['node']).parent
+    done = subprocess.run(['npm', 'install', '--ignore-scripts', '--legacy-peer-deps', '--no-audit', '--no-fund', '--loglevel=error', name],
+                          cwd=place, env=dict(os.environ, PATH=f"{node}:{os.environ['PATH']}"), capture_output=True, text=True)
+    if done.returncode:
+        die(f'cannot download {name}: {done.stderr[-400:]}')
+    return place / 'node_modules' / re.sub(r'(?<=.)@.*', '', name)
+
+
 def extension(path):
     """What Pi loads, the files that belong to the extension, and what the sandbox has to show."""
-    path = Path(path).expanduser().resolve()
+    path = (published(str(path)[4:]) if str(path).startswith('npm:') else Path(path).expanduser()).resolve()
     if not path.exists():
         die(f'{path} does not exist')
     if not path.is_relative_to(HOME) and any(path.is_relative_to(p) for p in ('/proc', '/sys', '/dev', '/usr', '/etc')):
@@ -131,7 +147,7 @@ def extension(path):
     for b in sorted(set(binds)):  # A directory comes before what it contains.
         if not any(b.is_relative_to(k) for k in kept):
             kept.append(b)
-    return dict(path=str(path), roots=[str(r) for r in roots], binds=[str(b) for b in kept])
+    return dict(path=str(path), roots=[str(r) for r in roots], binds=[str(b) for b in kept], entries=[str(e.resolve()) for e in entries])
 
 
 def session_file(target, cuts):
@@ -232,11 +248,13 @@ def listeners(target, event):
     """Source lines that seem to register an event."""
     found = []
     for root in map(Path, target['roots']):
+        # Packages often ship both sources and a build. Only what Pi loads counts.
+        places = {Path(e).relative_to(root).parts[0] for e in target['entries'] if root.is_dir() and Path(e).is_relative_to(root) and len(Path(e).relative_to(root).parts) > 1}
         files = [root] if root.is_file() else [p for p in root.rglob('*') if p.suffix in ('.ts', '.js', '.mjs', '.cjs', '.tsx')
-                                               and not {'node_modules', 'test', 'tests'} & set(p.relative_to(root).parts)]
+                                               and (not places or p.relative_to(root).parts[0] in places) and not {'node_modules', 'test', 'tests'} & set(p.relative_to(root).parts)]
         for file in files[:2000]:
             for n, line in enumerate(file.read_text(errors='replace').splitlines(), 1):
-                if re.search(rf'''\.on\(\s*["'`]{event}["'`]''', line) and not re.match(r'\s*(//|\*|/\*)', line):
+                if re.search(rf'''\bon\(\s*["'`]{event}["'`]''', line) and not re.match(r'\s*(//|\*|/\*)', line):
                     found.append(f'{file.name if root.is_file() else file.relative_to(root)}:{n}')
     return found
 
@@ -276,20 +294,37 @@ def judge(report, target, against, base, mine, small):
     for phase in PER_TURN:
         for cause, methods in passes(phase).items():
             causes.setdefault(cause, {})[phase] = methods
-    for cause, where in causes.items():
-        phase = next(p for p in PER_TURN if p in where)
-        method, n = max(where[phase].items(), key=lambda m: m[1])
-        details = [f'{method} {HISTORY[method]}: {plural(n, "time")} {WHEN[phase][1]}'
-                   + (f', {max(where["tools"].values())} {WHEN["tools"][1]}' if 'tools' in where and phase != 'tools' else '')]
-        if cause.startswith('gate:'):
-            event = cause.split(':', 1)[1]
-            lines = listeners(target, event)
-            details.append('Registered at ' + ', '.join(lines[:4]) if lines else f'It listens for {event}')
-        else:
-            details.append(f'From {label(cause)}')
-        direct = any(k == f'getContextUsage <- {cause}' for k in ops(phases, phase))
-        details.append(ADVICE.get(cause) or (ADVICE['getContextUsage'] if direct else ''))
-        report.add('fail', f'Goes through the whole session history {WHEN[phase][0]}', *details)
+    if causes:
+        # Time spent in these passes, scaled to the 4 GB session of --bench huge. Good to about a factor of two.
+        def cost(phase):
+            return sum(phases.get(phase, {}).get('cost', {}).get(c, 0) for c in causes) * HUGE / LONG
+        replies = [cost(p) for p in ('reply', 'stream', 'reply after reload') if p in phases]
+        prices = dict(reply=statistics.median(replies) if replies else 0, tools=cost('tools'), typing=cost('typing'), resize=cost('resize'), idle=cost('idle'))
+        opened = any('readSession' in m for where in causes.values() for m in where.values())
+        ranked = sorted(causes, key=lambda c: -max(phases[p].get('cost', {}).get(c, 0) for p in causes[c]))
+        phase = next(p for p in PER_TURN if any(p in causes[c] for c in ranked))
+        worst = max(prices, key=prices.get)
+        serious = opened or max(ms / 4 if p == 'tools' else ms for p, ms in prices.items()) >= 100  # That reply has 4 turns.
+        about = lambda ms: f'{float(f"{ms:.1g}"):,.0f} ms'
+        details = ['Reads the whole session file' if opened else 'In a 4 GB session with 467,000 entries this takes roughly ' + ', '.join(
+            f'{about(prices[p])} {WHEN[p][1]}' for p in prices if p in (phase, worst) or prices[p] >= 100) if prices[worst] >= 1 else 'Takes under 1 ms even in a 4 GB session']
+        for cause in ranked[:6]:
+            where = causes[cause]
+            first = next(p for p in PER_TURN if p in where)
+            method, n = max(where[first].items(), key=lambda m: m[1])
+            work = f'{method} {HISTORY[method]}, {plural(n, "time")} {WHEN[first][1]}'
+            if cause.startswith('gate:'):
+                event = cause.split(':', 1)[1]
+                lines = listeners(target, event)
+                details.append(f'{", ".join(lines[:4]) or "It"} listens for {event}: {work}')
+            else:
+                details.append(f'{label(cause)}: {work}')
+        if len(ranked) > 6:
+            details.append(f'And {len(ranked) - 6} more places')
+        details += [ADVICE[c] for c in ranked if c in ADVICE]
+        if any(k == f'getContextUsage <- {c}' for c in causes for p in PER_TURN for k in ops(phases, p)):
+            details.append(ADVICE['getContextUsage'])
+        report.add('fail' if serious else 'warn', f'Goes through the whole session history {WHEN[phase][0]}', *details)
     for phase, when in (('startup', 'when it starts'), ('reload 3', 'on every reload')):
         found = {c: max(m.values()) for c, m in passes(phase).items()}
         if found and (phase == 'startup' or not passes('startup')):
@@ -351,19 +386,34 @@ def judge(report, target, against, base, mine, small):
     if worst and busy[worst] > 120:
         where = ', '.join(f'{busy[p]:.0f} ms {WHEN[p][1]}' for p in busy if busy[p] > 120)
         report.add('fail' if busy[worst] > 300 else 'warn', f'Keeps Pi busy {WHEN[worst][0]}', f'Extra time in which Pi cannot react: {where}')
+    # Once can be the first compilation or a preload. Twice is what users get.
     slow = {}
-    for phase, p in phases.items():
+    for p in phases.values():
         for event, h in p['handlers'].items():
-            ms = min(h['max'], short.get(phase, {}).get('handlers', {}).get(event, h)['max'])
-            if ms >= 100 and ms > slow.get(event, (0,))[0]:
-                slow[event] = (ms, phase)
-    for event, (ms, phase) in slow.items():
-        report.add('warn', f'The {event} handler took {ms:.0f} ms ({phase})', 'Pi waits for it. Use --bench to see the effect.')
+            slow.setdefault(event, []).extend(h['slow'])
+    again = {event for p in short.values() for event, h in p['handlers'].items() if h['slow']}
+    for event, times in slow.items():
+        if len(times) > 1 and event in again:
+            report.add('warn', f'The {event} handler is slow', f'{plural(len(times), "time")} over 100 ms, typically {statistics.median(times):.0f} ms. Pi waits for it.')
+    if all(r in p for p in (phases, short, stock) for r in RELOADS):
+        extra = min(min(p[r]['active'] for r in RELOADS[1:]) for p in (phases, short)) - min(stock[r]['active'] for r in RELOADS[1:])
+        if extra > 500:
+            report.add('warn', f'Loads slowly: {extra / 1000:.1f} seconds more for every start and reload on this machine')
+    programs = {p: sum(phases[p]['programs'].values()) for p in ('typing', 'reply', 'stream', 'idle') if p in phases and sum(phases[p]['programs'].values())}
+    if programs:
+        phase = next(iter(programs))
+        names = {}
+        for p in programs:
+            for key in phases[p]['programs']:
+                name, at = key.split(' <- ')
+                names.setdefault(name, []).append(label(at))
+        report.add('warn', f'Starts programs {WHEN[phase][0]}', f'{plural(programs[phase], "program")} {WHEN[phase][1]}',
+                   *(f'{name} from {", ".join(dict.fromkeys(at))}' for name, at in list(names.items())[:3]))
     if mine.get('quit') and small.get('quit') and base.get('quit') and min(mine['quit'], small['quit']) > base['quit'] + 1:
         report.add('warn', f'Delays quitting by {min(mine["quit"], small["quit"]) - base["quit"]:.0f} seconds')
-    for phase in ('typing', 'stream'):
+    for phase, limit in (('typing', 10), ('stream', 50)):  # 13 keys, and over 90 updates.
         blocking = {k: n for k, n in ops(phases, phase).items() if k.startswith(BLOCKING)}
-        if sum(blocking.values()) > 10:
+        if sum(blocking.values()) > limit:
             top = max(blocking, key=blocking.get)
             report.add('warn', f'Reads or writes files synchronously {WHEN[phase][0]}',
                        f'{sum(blocking.values())} calls, most from {label(top.split(" <- ")[1])} ({top.split(" <- ")[0]})')
@@ -377,7 +427,14 @@ def judge(report, target, against, base, mine, small):
         size = lambda run_: max(p['footprint'] for p in run_.values())
         grown = size(phases) - size(stock)
         if abs(grown) > 200:
-            report.add('note', f'Changes the system prompt and tool definitions by {grown:+,} characters', f'Roughly {round(grown / 4):+,} tokens on every request')
+            sizes = [{}, {}]
+            for run_, out in zip((stock, phases), sizes):
+                for p in run_.values():
+                    for name, n in p['parts'].items():
+                        out[name] = max(n, out.get(name, 0))
+            top = sorted(((n - sizes[0].get(name, 0), name) for name, n in sizes[1].items()), reverse=True)[:3]
+            report.add('warn' if grown > 20_000 else 'note', f'Changes the system prompt and tool definitions by {grown:+,} characters', f'Roughly {round(grown / 4):+,} tokens in every request',
+                       'Largest: ' + ', '.join(f'{name} {n:+,}' for n, name in top if n > 200))
 
 
 def check(args, work, target, against, report):
@@ -507,7 +564,7 @@ def bench(args, work, target, against, report):
 
 def main():
     parser = argparse.ArgumentParser(prog='pi-extcheck', description=__doc__, epilog='Exit codes: 0 nothing found, 1 problems found, 2 inconclusive, 3 the check itself failed.')
-    parser.add_argument('extension', help='extension file, or a package directory')
+    parser.add_argument('extension', help='extension file, package directory or npm:NAME')
     parser.add_argument('--against', metavar='OLD', help='compare with an older version instead of plain Pi')
     parser.add_argument('--bench', choices=SIZES, help='measure time instead of counting work: normal, big (583 MB) or huge (4.1 GB) session')
     parser.add_argument('--pairs', type=int, default=6, help='benchmark rounds, doubled once if inconclusive (default 6)')

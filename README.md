@@ -16,14 +16,18 @@ An empty `turn_end` handler makes Pi copy the whole session after every reply. I
 
 The default check counts how often Pi goes through the session's history, with and without the extension. One extra pass per reply is a finding at any speed, which is why it only needs a small session.
 
+`npm:NAME` checks a published package. Its install scripts don't run.
+
+The cost in a 4 GB session is an estimate from a 16,000-entry one. For four popular packages, it was within a factor of two of what `--bench huge` measured. Under 100 ms per reply is a warning, not a problem.
+
 ## What it finds
 
 | ✖ Problems | ! Worth a look | · For information |
 |---|---|---|
-| Extra passes over the history or session file, with the line or event that causes them | Handlers that take over 100 ms | History read once at startup |
-| Work that grows with the length of the session | Synchronous file access while typing or streaming | Added prompt and tool size |
+| Extra passes over the history or session file, with the lines that cause them and the cost in a 4 GB session | Handlers that repeatedly take over 100 ms | History read once at startup |
+| Work that grows with the length of the session | Synchronous file access while typing or streaming | Added prompt and tool size, a warning above 20,000 characters |
 | Code that keeps Pi busy while you type or a reply streams | Handlers that multiply after reloads | Network attempts |
-| Earlier parts of the conversation changed between requests, which limits prompt caching | Slow quitting | |
+| Earlier parts of the conversation changed between requests, which limits prompt caching | Slow loading and quitting, programs started for every reply | |
 | Timers and listeners left behind on every reload | | |
 | Errors, crashes and hangs | | |
 
@@ -47,4 +51,4 @@ The extension runs without network access, in its own process and mount namespac
 
 Linux with unprivileged user namespaces, Python 3.11 or newer and Pi 1.11. It counts by patching Pi's internals. If one is missing after a Pi update, it stops with an error. It can't notice a new expensive path in Pi, so review `HISTORY` in `pi-extcheck` and `lib/probe.ts` for each new minor version.
 
-`test/run.py` runs it on 35 small extensions with a known result, and on a few package layouts. It takes about seven minutes.
+`test/run.py` runs it on 37 small extensions with a known result, and on a few package layouts. It takes about seven minutes.
