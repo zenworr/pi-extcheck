@@ -1,0 +1,567 @@
+#!/usr/bin/env python3
+"""Checks what a Pi extension costs, on demand, in the real Pi terminal and without network access."""
+import argparse, concurrent.futures, json, os, re, shutil, signal, statistics, subprocess, sys, tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+LIB = HERE / 'lib'
+HOME = Path.home().resolve()
+# Work that walks or copies the session's history, however quick it looks in a small one.
+HISTORY = {
+    'buildSessionProjection': 'rebuilds the context from the session',
+    '_buildBoundaryContext': 'copies the session to build the boundary context',
+    'getBranch': 'walks the whole branch',
+    'getEntries': 'copies the list of all entries',
+    'getTree': 'builds the tree of all entries',
+    'getChildren': 'searches all entries',
+    'readSession': 'opens the session file',
+}
+ADVICE = {
+    'gate:turn_end': 'Just listening for turn_end makes Pi do this. Use message_end (role "assistant") unless you need saved entry IDs, entries or continue.',
+    'gate:agent_before_settle': 'Just listening for agent_before_settle makes Pi do this. Use agent_settled unless you need entries or continue.',
+    'getContextUsage': 'ctx.getContextUsage() can rebuild the context. Call it rarely and keep the result.',
+}
+BLOCKING = ('readFileSync', 'readdirSync', 'statSync', 'writeFileSync', 'appendFileSync')
+PER_TURN = ('reply', 'typing', 'tools', 'stream', 'reply after reload', 'resize', 'idle')
+WHEN = {
+    'reply': ('after every reply', 'for one reply'), 'typing': ('while typing', 'for 13 keys'),
+    'tools': ('when tools run', 'for a reply with 3 tool calls'), 'stream': ('while a reply streams', 'for one long reply'),
+    'reply after reload': ('after a reload', 'for one reply'), 'resize': ('when the window is resized', 'for 2 resizes'),
+    'idle': ('while idle', 'in 1.5 seconds'),
+}
+RELOADS = ('reload 1', 'reload 2', 'reload 3')
+# Longer than any sensible fixed limit an extension puts on its own reads would hide.
+SHORT, LONG = 2000, 16000
+SIZES = {'normal': 0, 'big': 256, 'huge': 1800}
+# Differences below the larger of these aren't worth reporting: absolute, relative.
+TOLERANCE = {'startup': (10, .03), 'typing': (.3, .2), 'reply': (5, .05), 'tools': (10, .05), 'cpu': (60, .03), 'memory': (15, .02)}
+UNIT = {'memory': 'MiB'}
+
+
+def die(message):
+    print(f'pi-extcheck: {message}', file=sys.stderr)
+    raise SystemExit(3)
+
+
+def locate(pi):
+    """Finds the Node binary and Pi release behind the `pi` command."""
+    if pi:
+        cli = Path(pi).resolve()
+        node = shutil.which('node')
+    else:
+        base = Path(os.environ.get('PI_CODING_AGENT_DIR', HOME / '.pi/agent')) / 'install'
+        current = base / 'current-version'
+        node = Path(os.environ.get('XDG_DATA_HOME', HOME / '.local/share')) / 'pi-node/current/bin/node'
+        if current.exists() and node.exists():
+            cli = base / 'releases' / current.read_text().strip() / 'node_modules/.bin/pi'
+        else:
+            found = shutil.which('pi')
+            if not found:
+                die('cannot find Pi. Pass --pi PATH to its cli.js.')
+            cli, node = Path(found), shutil.which('node')
+        cli = cli.resolve()
+    if not node or cli.suffix not in ('.js', '.mjs'):
+        die(f'{cli} is not a Node program. Pass --pi PATH to Pi\'s cli.js.')
+    package = next((p for p in cli.parents if p.name == 'pi-coding-agent' and (p / 'package.json').exists()), None)
+    if not package:
+        die(f'{cli} is not inside a pi-coding-agent package.')
+    modules = next((p for p in reversed(package.parents) if p.name == 'node_modules'), package)
+    version = json.loads((package / 'package.json').read_text())['version']
+    node = Path(node).resolve()
+    return dict(node=str(node), cli=str(cli), version=version, binds=[str(node.parent.parent), str(modules)])
+
+
+IMPORT = re.compile(r'''(?:\bfrom|\bimport|\brequire\s*\(|\bimport\s*\()\s*["'](\.\.?/[^"']+)["']''')
+
+
+def imported(entry):
+    """The files a standalone extension imports by relative path, without exposing the rest of the directory."""
+    found, queue = [], [entry]
+    while queue and len(found) < 500:
+        file = queue.pop()
+        if file in found:
+            continue
+        found.append(file)
+        if file.suffix == '.json':
+            continue
+        for name in IMPORT.findall(file.read_text(errors='replace')):
+            base = file.parent / name
+            stem = base.with_suffix('') if base.suffix in ('.js', '.mjs', '.cjs') else base
+            options = [base, *(Path(f'{stem}{s}') for s in ('.ts', '.tsx', '.mts', '.js', '.mjs', '.cjs', '.json')),
+                       *(base / f'index{s}' for s in ('.ts', '.js', '.mjs'))]
+            if match := next((o.resolve() for o in options if o.is_file()), None):
+                queue.append(match)
+    return found
+
+
+def extension(path):
+    """What Pi loads, the files that belong to the extension, and what the sandbox has to show."""
+    path = Path(path).expanduser().resolve()
+    if not path.exists():
+        die(f'{path} does not exist')
+    if not path.is_relative_to(HOME) and any(path.is_relative_to(p) for p in ('/proc', '/sys', '/dev', '/usr', '/etc')):
+        die(f'cannot check an extension in {path.parent}')
+    own = path if path.is_dir() else next((p for p in path.parents if (p / 'package.json').is_file() and p != HOME
+                                           and not HOME.is_relative_to(p) and not (p / 'auth.json').exists()), None)
+    roots = [own] if own else []
+    entries = [path] if path.is_file() else []
+    if path.is_dir() and (path / 'package.json').is_file():
+        declared = (json.loads((path / 'package.json').read_text()).get('pi') or {}).get('extensions') or []
+        for name in declared:
+            if name[0] not in '!-+' and '*' not in name:
+                if not (path / name).exists():
+                    die(f'package.json lists {name}, which does not exist')
+                entries += [path / name] if (path / name).is_file() else []
+    for entry in entries:
+        roots += [f for f in imported(entry.resolve()) if not any(f.is_relative_to(r) for r in roots)]
+    binds = list(roots)
+    # Dependencies can sit in any node_modules above, and can be links to somewhere else.
+    base = own or path.parent
+    places = [p for p in (base, *base.parents) if p.name == 'node_modules'] + [p / 'node_modules' for p in (base, *base.parents) if p.name != 'node_modules']
+    for modules in dict.fromkeys(places):
+        if not modules.is_dir() or modules.parent == HOME or HOME.is_relative_to(modules):
+            continue
+        binds.append(modules)
+        for item in [*modules.iterdir(), *(i for scope in modules.glob('@*') if scope.is_dir() for i in scope.iterdir())]:
+            if item.is_symlink() and item.exists():
+                to = item.resolve()
+                if to != HOME and not HOME.is_relative_to(to):
+                    binds.append(to)
+    kept = []
+    for b in sorted(set(binds)):  # A directory comes before what it contains.
+        if not any(b.is_relative_to(k) for k in kept):
+            kept.append(b)
+    return dict(path=str(path), roots=[str(r) for r in roots], binds=[str(b) for b in kept])
+
+
+def session_file(target, cuts):
+    """A synthetic session. Nothing here comes from a real one."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, PATH=f"{Path(PI['node']).parent}:{os.environ['PATH']}")
+    # fixture.mjs imports Pi's packages, so run it from a directory that resolves them.
+    link = target.parent / 'node_modules'
+    if not link.exists():
+        link.symlink_to(PI['binds'][1])
+        shutil.copy(LIB / 'fixture.mjs', target.parent / 'fixture.mjs')
+    done = subprocess.run([PI['node'], target.parent / 'fixture.mjs', target, str(cuts), '0'], env=env, cwd=target.parent,
+                          capture_output=True, text=True)
+    if done.returncode:
+        die('cannot create the test session: ' + done.stderr[-600:])
+    return json.loads(done.stdout)
+
+
+def deep_session(target, entries):
+    """Many small entries behind a compaction: long history, tiny context."""
+    clock = '2026-01-01T00:00:00.000Z'
+    with open(target, 'w') as f:
+        def add(i, parent, **entry):
+            f.write(json.dumps({'id': f'e{i}', 'parentId': parent, 'timestamp': clock, **entry}) + '\n')
+        f.write(json.dumps({'type': 'session', 'version': 3, 'id': '00000000-0000-4000-8000-000000000000', 'timestamp': clock,
+                            'cwd': str(target.parent)}) + '\n')
+        usage = dict(input=1, output=1, cacheRead=0, cacheWrite=0, totalTokens=2,
+                     cost=dict(input=0, output=0, cacheRead=0, cacheWrite=0, total=0))
+        for i in range(entries):
+            content = [{'type': 'text', 'text': f'sample {i}'}]
+            message = dict(role='user', content=content, timestamp=1) if i % 2 == 0 else dict(
+                role='assistant', content=content, api='faux', provider='faux', model='bench', usage=usage, stopReason='stop', timestamp=1)
+            add(i, f'e{i-1}' if i else None, type='message', message=message)
+        add(entries, f'e{entries-1}', type='compaction', firstKeptEntryId=f'e{entries-10}', tokensBefore=90000, summary='Checked earlier samples.')
+
+
+def run(work, name, extensions, session, plain=False, heap=None, drop=None, tmp=None):
+    """One Pi in its own sandbox. Returns the driver's result."""
+    room = work / name
+    box = room / 'box'
+    box.mkdir(parents=True)
+    if tmp:  # Keep the transform cache, so that only the first launch compiles the extension.
+        tmp.mkdir(exist_ok=True)
+        (box / 'tmp').symlink_to(tmp)
+    else:
+        (box / 'tmp').mkdir()
+    # Unix socket paths are limited to 108 bytes. /tmp is private to the sandbox.
+    spec = dict(socket='/tmp/xc.sock', session=str(session), plain=plain, drop=drop, node=PI['node'], cli=PI['cli'],
+                nodeArgs=[f'--max-old-space-size={heap}'] if heap else [], probe=str(LIB / 'probe.ts'),
+                exit=str(box / 'exit.json'), extensions=[{k: e[k] for k in ('path', 'roots')} for e in extensions])
+    (box / 'spec.json').write_text(json.dumps(spec))
+    binds = dict.fromkeys([*PI['binds'], str(LIB), *(b for e in extensions for b in e['binds'])])
+    writable = [str(session.parent), *([str(tmp)] if tmp else [])]
+    limit = 900 if heap else 240
+    command = ['unshare', '--user', '--map-root-user', '--mount', '--net', '--pid', '--ipc', '--uts', '--fork', '--kill-child',
+               'bash', str(LIB / 'sandbox.sh'), str(room), *binds, '--rw', *writable, '--', sys.executable if sys.executable.startswith('/usr/') else '/usr/bin/python3',
+               '-I', str(LIB / 'driver.py')]
+    proc = subprocess.Popen(command, env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    try:
+        output, _ = proc.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        return dict(phases={}, failed=f'no result after {limit} seconds')
+    except BaseException:
+        os.killpg(proc.pid, signal.SIGKILL)
+        raise
+    try:
+        result = json.loads((box / 'result.json').read_text())
+    except FileNotFoundError:
+        die(f'the sandbox did not start: {output[-800:]}')
+    if missing := re.search(r"Cannot find (?:module|package) .{0,200}", result.get('failed', '').replace('\n', ' ')):
+        die(f'the extension needs a file the check could not provide. {missing[0]}')
+    loaded = (result['phases'].get('inventory') or next((p['inventory'] for p in reversed(list(result['phases'].values()))
+              if isinstance(p, dict)), None) or {}).get('loaded')
+    for e in extensions:
+        if 'failed' not in result and not any(Path(l).resolve().is_relative_to(e['path']) for l in loaded or []):
+            die(f"{e['path']} did not load")
+    return result
+
+
+class Report:
+    def __init__(self):
+        self.items = []
+
+    def add(self, level, title, *details):
+        self.items.append(dict(level=level, title=title, details=[d for d in details if d]))
+
+    def has(self, level):
+        return any(i['level'] == level for i in self.items)
+
+
+def plural(n, word):
+    return f'{n:g} {word}{"" if n == 1 else "s"}'
+
+
+def listeners(target, event):
+    """Source lines that seem to register an event."""
+    found = []
+    for root in map(Path, target['roots']):
+        files = [root] if root.is_file() else [p for p in root.rglob('*') if p.suffix in ('.ts', '.js', '.mjs', '.cjs', '.tsx')
+                                               and not {'node_modules', 'test', 'tests'} & set(p.relative_to(root).parts)]
+        for file in files[:2000]:
+            for n, line in enumerate(file.read_text(errors='replace').splitlines(), 1):
+                if re.search(rf'''\.on\(\s*["'`]{event}["'`]''', line) and not re.match(r'\s*(//|\*|/\*)', line):
+                    found.append(f'{file.name if root.is_file() else file.relative_to(root)}:{n}')
+    return found
+
+
+def judge(report, target, against, base, mine, small):
+    """Compares amounts of work, not time. An extra pass over the history is a finding at any speed."""
+    def label(text):
+        for e in (target, against):
+            for root in map(Path, e['roots'] if e else ()):
+                text = text.replace(f'{root}/', '').replace(f'{root.parent}/', '')
+        return text
+    phases, stock = ({k: v for k, v in r['phases'].items() if v} for r in (mine, base))
+    short = {k: v for k, v in small['phases'].items() if v}
+    ops = lambda run_, phase: run_.get(phase, {}).get('ops', {})
+    outside = lambda key: not key.endswith(' <- pi')
+
+    def passes(phase):
+        """Full passes over the history that the extension causes itself, minus those the old version had."""
+        out = {}
+        before = {}
+        for key, n in ops(stock, phase).items():
+            method, cause = key.split(' <- ', 1)
+            if method in HISTORY and outside(key):
+                before[method] = before.get(method, 0) + n
+        for key, n in ops(phases, phase).items():
+            method, cause = key.split(' <- ', 1)
+            if method in HISTORY and outside(key):
+                out.setdefault(cause, {})[method] = n
+        for method, n in before.items():  # Line numbers move between versions, so compare totals.
+            total = sum(m.get(method, 0) for m in out.values())
+            if total <= n:
+                for m in out.values():
+                    m.pop(method, None)
+        return {c: m for c, m in out.items() if m}
+
+    causes = {}
+    for phase in PER_TURN:
+        for cause, methods in passes(phase).items():
+            causes.setdefault(cause, {})[phase] = methods
+    for cause, where in causes.items():
+        phase = next(p for p in PER_TURN if p in where)
+        method, n = max(where[phase].items(), key=lambda m: m[1])
+        details = [f'{method} {HISTORY[method]}: {plural(n, "time")} {WHEN[phase][1]}'
+                   + (f', {max(where["tools"].values())} {WHEN["tools"][1]}' if 'tools' in where and phase != 'tools' else '')]
+        if cause.startswith('gate:'):
+            event = cause.split(':', 1)[1]
+            lines = listeners(target, event)
+            details.append('Registered at ' + ', '.join(lines[:4]) if lines else f'It listens for {event}')
+        else:
+            details.append(f'From {label(cause)}')
+        direct = any(k == f'getContextUsage <- {cause}' for k in ops(phases, phase))
+        details.append(ADVICE.get(cause) or (ADVICE['getContextUsage'] if direct else ''))
+        report.add('fail', f'Goes through the whole session history {WHEN[phase][0]}', *details)
+    for phase, when in (('startup', 'when it starts'), ('reload 3', 'on every reload')):
+        found = {c: max(m.values()) for c, m in passes(phase).items()}
+        if found and (phase == 'startup' or not passes('startup')):
+            n = sum(found.values())
+            report.add('warn' if n > 4 else 'note', f'Reads the whole session history {when} ({plural(n, "time")})', 'From ' + ', '.join(label(c) for c in list(found)[:3]))
+    # Work without an extension on the stack, for example through a shared helper.
+    for phase in PER_TURN:
+        for method in HISTORY:
+            n, usual = (ops(r, phase).get(f'{method} <- pi', 0) for r in (phases, stock))
+            if n >= usual + 10 and n > 2 * usual and not causes:
+                report.add('warn', f'Pi goes through the session history more often {WHEN[phase][0]}', f'{method}: {usual} → {n}. The cause is unknown.')
+                break
+
+    # The same action reading more entries in a longer session means a hand-written walk.
+    walks = {}
+    for phase in PER_TURN:
+        lookups = lambda run_: {k.split(' <- ')[1]: n for k, n in ops(run_, phase).items() if k.startswith('getEntry <- /')}
+        many, few, old = lookups(phases), lookups(short), sum(lookups(stock).values())
+        if phase not in short or sum(many.values()) <= 1.5 * old:
+            continue
+        for cause, n in many.items():
+            if n > LONG / 4 and n > 3 * few.get(cause, 0):
+                walks.setdefault(cause, []).append((phase, few.get(cause, 0), n))
+    for cause, found in walks.items():
+        phase, few, many = found[0]
+        report.add('fail', 'Reads more entries as the session grows', f'{few:,} lookups with {SHORT:,} entries, {many:,} with {LONG:,}, {WHEN[phase][1]}',
+                   'Also ' + ', '.join(WHEN[f[0]][0] for f in found[1:]) if len(found) > 1 else '', f'From {label(cause)}')
+
+    errors = lambda run_: [label(e) for p in run_['phases'].values() if p for e in p['errors']] + [label(e) for e in run_.get('exitErrors', [])]
+    known = set(errors(base))
+    for error in [e for e in dict.fromkeys(errors(mine) + errors(small)) if e not in known][:5]:
+        report.add('fail', 'Threw an error', error)
+
+    broken = {p: phases[p]['broken'] for p in phases if len(phases[p]['broken']) > len(stock.get(p, {'broken': []})['broken'])}
+    if broken:
+        report.add('fail', 'Changes earlier parts of the conversation between requests',
+                   f'First difference at {next(iter(broken.values()))[0]}, during: {", ".join(broken)}',
+                   'Providers can only reuse their prompt cache up to the first difference.')
+
+    if all(r in phases and r in stock for r in RELOADS):
+        counts = lambda run_, kind: [run_[r]['alive'].get(kind, 0) for r in RELOADS]
+        for kind in sorted({k for r in RELOADS for k in phases[r]['alive']}):
+            a, b, c = counts(phases, kind)
+            x, _, z = counts(stock, kind)
+            if a < b < c and c - a > max(0, z - x):
+                report.add('fail', f'Leaves {kind} behind on every reload', f'{a}, {b}, {c} after reloads 1, 2 and 3. Clean up in session_shutdown.')
+
+    calls, again = phases.get('reply', {}).get('handlers', {}), phases.get('reply after reload', {}).get('handlers', {})
+    doubled = [e for e in again if e in calls and e != 'message_update' and again[e]['n'] >= 2 * calls[e]['n'] + 1]
+    if doubled:
+        report.add('warn', 'Handlers run more often after 3 reloads', ', '.join(f'{e}: {calls[e]["n"]} → {again[e]["n"]}' for e in doubled))
+
+    # Time is only used where the difference is far larger than noise, and both runs have to agree.
+    busy = {}
+    for phase in ('typing', 'stream', 'idle', 'resize', 'reply'):
+        if phase in phases and phase in short and phase in stock:
+            busy[phase] = min(phases[phase]['active'], short[phase]['active']) - stock[phase]['active']
+    worst = max(busy, key=busy.get, default=None)
+    if worst and busy[worst] > 120:
+        where = ', '.join(f'{busy[p]:.0f} ms {WHEN[p][1]}' for p in busy if busy[p] > 120)
+        report.add('fail' if busy[worst] > 300 else 'warn', f'Keeps Pi busy {WHEN[worst][0]}', f'Extra time in which Pi cannot react: {where}')
+    slow = {}
+    for phase, p in phases.items():
+        for event, h in p['handlers'].items():
+            ms = min(h['max'], short.get(phase, {}).get('handlers', {}).get(event, h)['max'])
+            if ms >= 100 and ms > slow.get(event, (0,))[0]:
+                slow[event] = (ms, phase)
+    for event, (ms, phase) in slow.items():
+        report.add('warn', f'The {event} handler took {ms:.0f} ms ({phase})', 'Pi waits for it. Use --bench to see the effect.')
+    if mine.get('quit') and small.get('quit') and base.get('quit') and min(mine['quit'], small['quit']) > base['quit'] + 1:
+        report.add('warn', f'Delays quitting by {min(mine["quit"], small["quit"]) - base["quit"]:.0f} seconds')
+    for phase in ('typing', 'stream'):
+        blocking = {k: n for k, n in ops(phases, phase).items() if k.startswith(BLOCKING)}
+        if sum(blocking.values()) > 10:
+            top = max(blocking, key=blocking.get)
+            report.add('warn', f'Reads or writes files synchronously {WHEN[phase][0]}',
+                       f'{sum(blocking.values())} calls, most from {label(top.split(" <- ")[1])} ({top.split(" <- ")[0]})')
+    network = {}
+    for p in phases.values():
+        for who, n in p['network'].items():
+            network[who] = network.get(who, 0) + n
+    if network:
+        report.add('note', f'Tried to use the network {plural(sum(network.values()), "time")} (blocked here)', 'From ' + ', '.join(label(w) for w in list(network)[:3]))
+    if 'reply after reload' in phases:
+        size = lambda run_: max(p['footprint'] for p in run_.values())
+        grown = size(phases) - size(stock)
+        if abs(grown) > 200:
+            report.add('note', f'Changes the system prompt and tool definitions by {grown:+,} characters', f'Roughly {round(grown / 4):+,} tokens on every request')
+
+
+def check(args, work, target, against, report):
+    sessions = work / 'sessions'
+    sessions.mkdir()
+    def go(name, extensions, entries, **options):
+        # Its own copy: Pi appends to the session it opens.
+        file = sessions / name / 'session.jsonl'
+        file.parent.mkdir()
+        deep_session(file, entries)
+        return run(work, name, extensions, file, **options)
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        jobs = [pool.submit(go, 'before', [against] if against else [], LONG), pool.submit(go, 'extension', [target], LONG),
+                pool.submit(go, 'short', [target], SHORT)]
+        base, mine, small = (j.result() for j in jobs)
+    if 'failed' in base:
+        die(f'the comparison run failed: {base["failed"]}')
+    if base['problems'] and not against:
+        die(f'the test itself did not work: {"; ".join(base["problems"])}')
+    for result, name in ((mine, 'long'), (small, 'short')):
+        if 'failed' in result:
+            reached = next(reversed(result['phases']), 'startup')
+            report.add('fail', 'Pi did not get through the test with this extension', f'Stopped at: {reached} ({name} session)', result['failed'],
+                       'It may be waiting for input. Dialogs are not answered.' if 'waiting for settled' in result['failed'] else '')
+            break
+    for problem in [p for p in dict.fromkeys(mine['problems'] + small['problems']) if p not in base['problems']]:
+        report.add('unclear', 'The extension changed what the test does, so part of it was not measured', problem)
+    judge(report, target, against, base, mine, small)
+    # Prove what a gate costs by taking away that one subscription.
+    gates = lambda result: {k.split(':')[1] for p in result['phases'].values() if p for k in p['ops'] if k.startswith('_buildBoundaryContext <- gate:')}
+    for gate in sorted(gates(mine) - gates(base))[:2]:
+        if 'failed' in mine:
+            break
+        without = go(f'without-{gate}', [target], LONG, drop=gate)
+        for item in report.items:
+            if 'failed' not in without and any(gate in d for d in item['details']) and item['level'] == 'fail':
+                item['details'].append(f'Confirmed: without its {gate} handlers, ' + ('this work remains.' if gate in gates(without) else 'this work is gone.'))
+    last = next((p['inventory'] for p in reversed(list(mine['phases'].values())) if p), {})
+    names = {'startup': 'startup', 'typing': 'typing', 'reply': 'replies', 'tools': 'tool calls', 'stream': 'streaming', 'resize': 'resize', 'reload 3': 'reload'}
+    skipped = {p.split(':')[0] for p in mine['problems']}
+    tested = [n for p, n in names.items() if mine['phases'].get(p) and p not in skipped] + (['quit'] if 'failed' not in mine else [])
+    return dict(tested=tested, commands=last.get('commands', []), tools=[t for t in last.get('tools', []) if t != 'bash'], events=last.get('events', [])), \
+        dict(before=base, extension=mine, short=small)
+
+
+def bench(args, work, target, against, report):
+    """Pairs of runs, with an identical control to show how much results vary by themselves."""
+    pairs, size = args.pairs, args.bench
+    sessions = work / 'sessions'
+    sessions.mkdir()
+    file = sessions / 'session.jsonl'
+    if size == 'huge':
+        available = int(re.search(r'MemAvailable:\s+(\d+)', Path('/proc/meminfo').read_text())[1]) / 2**20
+        free = shutil.disk_usage(work).free / 2**30
+        if available < 8 or free < 8:
+            die(f'the huge session needs 8 GiB of free memory and disk; this machine has {available:.0f} and {free:.0f}')
+    print(f'Creating the {size} session…', file=sys.stderr)
+    fixture = session_file(file, SIZES[size])
+    length = file.stat().st_size
+    heap = 8192 if size == 'huge' else None
+    variants = {'before': [against] if against else [], 'control': [against] if against else [], 'extension': [target]}
+    rows = {name: [] for name in variants}
+    counter = 0
+    def one(name):
+        nonlocal counter
+        counter += 1
+        os.truncate(file, length)  # Forget what the previous run appended.
+        result = run(work, f'b{counter}', variants[name], file, plain=True, heap=heap, tmp=work / 'cache')
+        shutil.rmtree(work / f'b{counter}', ignore_errors=True)
+        if 'failed' in result:
+            if name == 'extension':
+                report.add('fail', 'Pi did not get through the benchmark with this extension', result['failed'])
+                return None
+            die(f'the comparison run failed: {result["failed"]}')
+        if result['problems'] and name == 'extension':
+            report.add('unclear', 'The extension changed what the benchmark does, so the times are not comparable', *dict.fromkeys(result['problems']))
+            return None
+        return result['phases']
+    for name in ('before', 'extension'):  # Fill the transform cache. Not counted.
+        if one(name) is None:
+            return fixture, rows
+    order = list(variants)
+    def collect(n):
+        for i in range(n):
+            print(f'Round {len(rows["before"]) + 1}…', file=sys.stderr)
+            for name in order[i % 3:] + order[:i % 3]:
+                row = one(name)
+                if row is None:
+                    return False
+                rows[name].append(row)
+        return True
+    def verdicts():
+        out = {}
+        for metric, (absolute, relative) in TOLERANCE.items():
+            get = lambda name: [r[metric] for r in rows[name]]
+            before, control, mine = get('before'), get('control'), get('extension')
+            usual = statistics.median(before + control)
+            allowed = max(absolute, relative * usual)
+            diffs = [m - (b + c) / 2 for m, b, c in zip(mine, before, control)]
+            # Twice the typical gap between identical runs. The largest gap would only grow with more pairs.
+            noise = 2 * statistics.median(abs(b - c) for b, c in zip(before, control))
+            middle = statistics.median(diffs)
+            agree = sum(d > allowed for d in diffs) >= len(diffs) - len(diffs) // 12
+            if middle > allowed:
+                verdict = 'slower' if agree and middle > noise else 'inconclusive'
+            else:
+                verdict = 'ok' if noise <= 2 * allowed or -middle > noise else 'inconclusive'
+            out[metric] = dict(before=usual, extension=statistics.median(mine), difference=middle,
+                               noise=noise, allowed=allowed, verdict=verdict)
+        return out
+    if not collect(pairs):
+        return fixture, rows
+    result = verdicts()
+    if any(v['verdict'] == 'inconclusive' for v in result.values()):
+        if not collect(pairs):
+            return fixture, rows
+        result = verdicts()
+    for metric, v in result.items():
+        unit = UNIT.get(metric, 'ms')
+        if v['verdict'] == 'slower':
+            report.add('fail', f'{metric.capitalize()} got worse: {v["before"]:.1f} → {v["extension"]:.1f} {unit}',
+                       f'In {"all" if len(rows["before"]) < 12 else "at least 11 of"} {len(rows["before"])} rounds. Identical runs differ by about {v["noise"] / 2:.1f} {unit}.')
+        elif v['verdict'] == 'inconclusive':
+            report.add('unclear', f'{metric.capitalize()}: too noisy to tell', f'Difference {v["difference"]:+.1f} {unit}, and identical runs differ by about {v["noise"] / 2:.1f} {unit}.')
+    return dict(entries=fixture['entries'], bytes=length, pairs=len(rows['before']), metrics=result), rows
+
+
+def main():
+    parser = argparse.ArgumentParser(prog='pi-extcheck', description=__doc__, epilog='Exit codes: 0 nothing found, 1 problems found, 2 inconclusive, 3 the check itself failed.')
+    parser.add_argument('extension', help='extension file, or a package directory')
+    parser.add_argument('--against', metavar='OLD', help='compare with an older version instead of plain Pi')
+    parser.add_argument('--bench', choices=SIZES, help='measure time instead of counting work: normal, big (583 MB) or huge (4.1 GB) session')
+    parser.add_argument('--pairs', type=int, default=6, help='benchmark rounds, doubled once if inconclusive (default 6)')
+    parser.add_argument('--pi', metavar='CLI', help="Pi's cli.js (default: the installed Pi)")
+    parser.add_argument('--json', action='store_true', help='print everything as JSON')
+    parser.add_argument('--keep', action='store_true', help='keep the work directory')
+    args = parser.parse_args()
+    if args.pairs < 3:
+        parser.error('--pairs must be at least 3')
+    if sys.platform != 'linux':
+        die('needs Linux')
+    global PI
+    PI = locate(args.pi)
+    target, against = extension(args.extension), extension(args.against) if args.against else None
+    report = Report()
+    if not PI['version'].startswith('1.11.'):
+        report.add('note', f"Written for Pi 1.11; this is {PI['version']}", 'New expensive paths in Pi may be missing.')
+    work = Path(tempfile.mkdtemp(prefix='pi-extcheck-', dir=os.environ.get('TMPDIR', '/var/tmp')))
+    try:
+        extra, raw = (bench if args.bench else check)(args, work, target, against, report)
+    finally:
+        if args.keep:
+            print(f'Kept {work}', file=sys.stderr)
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+    failed, unclear = report.has('fail'), report.has('unclear')
+    if args.json:
+        print(json.dumps(dict(pi=PI['version'], extension=target['path'], findings=report.items, details=extra, raw=raw), indent=1))
+    else:
+        show(args, target, against, report, extra)
+    raise SystemExit(1 if failed else 2 if unclear else 0)
+
+
+def show(args, target, against, report, extra):
+    colour = sys.stdout.isatty()
+    marks = {'fail': ('✖', 31), 'warn': ('!', 33), 'unclear': ('?', 33), 'note': ('·', 36)}
+    print(f"{Path(target['path']).name} on Pi {PI['version']}, compared with {'plain Pi' if not against else against['path']}\n")
+    for level, (mark, code) in marks.items():
+        for item in (i for i in report.items if i['level'] == level):
+            print((f'\x1b[{code}m{mark}\x1b[0m' if colour else mark) + ' ' + item['title'])
+            for detail in item['details']:
+                print('    ' + detail.replace('\n', '\n    '))
+    if not any(report.has(level) for level in ('fail', 'unclear', 'warn')):
+        print('✔ No problems found in the parts tested' if not args.bench else '✔ No measurable slowdown')
+    if args.bench and 'metrics' in extra:
+        print(f"\n{'':10}{'before':>12}{'extension':>12}{'noise':>10}   ({extra['pairs']} rounds, {extra['bytes'] / 1e6:,.1f} MB, {extra['entries']:,} entries)")
+        for metric, v in extra['metrics'].items():
+            print(f"{metric:10}{v['before']:12.1f}{v['extension']:12.1f}{v['noise']:10.1f} {UNIT.get(metric, 'ms'):4}{v['verdict']}")
+    if not args.bench:
+        print('\nTested: ' + ', '.join(extra['tested']))
+        untested = [('commands', [f'/{c}' for c in extra['commands']]), ('tools', extra['tools']), ('events that never happened', extra['events'])]
+        if any(names for _, names in untested):
+            print('Not tested: ' + '; '.join(f'{kind}: {", ".join(names)}' for kind, names in untested if names))
+
+
+if __name__ == '__main__':
+    main()

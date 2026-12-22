@@ -1,0 +1,285 @@
+// Loaded into the real Pi next to the extension under test. It scripts the model and reports
+// to driver.py over a socket. Unless the run is a benchmark, it also counts work Pi does.
+// It patches Pi internals. A missing one is an error, never a zero.
+import { AsyncLocalStorage } from "node:async_hooks";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import net from "node:net";
+import timers from "node:timers";
+import { fauxAssistantMessage as reply, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import * as Pi from "@earendil-works/pi-coding-agent";
+
+const spec = JSON.parse(fs.readFileSync(process.env.XC_SPEC!, "utf8"));
+const roots: string[] = spec.extensions.flatMap((e: { roots: string[] }) => e.roots);
+const writeFile = fs.writeFileSync;
+type Counts = Record<string, number>;
+interface Active { extension: string; event: string; running: boolean }
+
+// Expected model requests and tool calls. A run that did anything else measured something else.
+const SCENARIOS: Record<string, { requests: number; tools: number }> = {
+  reply: { requests: 1, tools: 0 }, tools: { requests: 4, tools: 3 }, stream: { requests: 1, tools: 0 },
+};
+
+function start() {
+  const socket = net.connect(spec.socket);
+  const send = (message: object) => socket.write(JSON.stringify(message) + "\n");
+  const als = new AsyncLocalStorage<Active | string>();
+  const fresh = () => ({ ops: {} as Counts, handlers: {} as Record<string, { n: number; ms: number; max: number }>,
+    broken: [] as string[], errors: [] as string[], network: {} as Counts, footprint: 0, active: 0 });
+  let row = fresh(), previous: string[] | undefined, previousRest = "";
+  let turn = { scenario: "reply", requests: 0, tools: 0, failed: "" };
+  const inventory = { loaded: [] as string[], events: [] as string[], commands: [] as string[], tools: [] as string[] };
+  const seen = new Set<string>(), ran = new Set<string>();
+  const inside = (path = "") => roots.some(r => path === r || path.startsWith(r + "/"));
+  const count = (table: Counts, key: string) => { table[key] = (table[key] ?? 0) + 1; };
+
+  let overhead = 0; // Time spent looking at stacks. Not the extension's.
+  // The extension frame closest to the call, as file:line.
+  function frame() {
+    const from = performance.now(), limit = Error.stackTraceLimit;
+    Error.stackTraceLimit = 60;
+    const stack = new Error().stack ?? "";
+    Error.stackTraceLimit = limit;
+    let found: string | undefined;
+    for (const line of stack.split("\n")) {
+      const at = /(?:file:\/\/)?(\/.*?):(\d+):\d+\)?$/.exec(line);
+      if (!at) continue;
+      const path = line.includes("file://") ? decodeURIComponent(at[1]) : at[1];
+      if (inside(path)) { found = `${path}:${at[2]}`; break; }
+    }
+    overhead += performance.now() - from;
+    return found;
+  }
+  function who() {
+    const at = frame(), context = als.getStore();
+    // Pi redraws and other later work inherit a handler's context, so only a stack names an extension.
+    if (at) return typeof context === "object" && context.running ? `${at} (${context.event})` : at;
+    return typeof context === "string" ? context : "pi";
+  }
+
+  function wrap(target: any, method: string, options: { gate?: (args: any[]) => string; size?: (result: any) => number } = {}) {
+    const original = target?.[method];
+    if (typeof original !== "function") throw Error(`unsupported Pi version: ${method} is missing`);
+    target[method] = function (this: unknown, ...args: any[]) {
+      const gate = options.gate?.(args);
+      const result = gate ? als.run(gate, () => original.apply(this, args)) : original.apply(this, args);
+      // A short part of the history costs nothing worth reporting.
+      if ((options.size?.(result) ?? Infinity) >= 1_000) count(row.ops, `${method} <- ${gate ?? who()}`);
+      return result;
+    };
+  }
+
+  const live = new Set<any>(); // Timers created by extension code
+  function instrument() {
+    const { SessionManager, AgentSession, ExtensionRunner } = Pi as any;
+    for (const m of ["buildSessionProjection", "getTree", "getChildren", "getEntry"]) wrap(SessionManager.prototype, m);
+    for (const m of ["getBranch", "getEntries"]) wrap(SessionManager.prototype, m, { size: r => r.length });
+    wrap(AgentSession.prototype, "_buildBoundaryContext", { gate: args => `gate:${args[1]}` });
+    wrap(AgentSession.prototype, "getContextUsage");
+    const report = ExtensionRunner.prototype.emitError;
+    ExtensionRunner.prototype.emitError = function (error: any) {
+      row.errors.push(`${error.extensionPath}: ${error.event}: ${error.error}`.slice(0, 500));
+      return report.call(this, error);
+    };
+
+    const files = fs as any;
+    const isSession = (path: unknown) => String(path) === spec.session;
+    for (const m of ["readFileSync", "readdirSync", "statSync", "writeFileSync", "appendFileSync", "openSync",
+      "readFile", "open", "createReadStream"]) {
+      const original = files[m], sync = m.endsWith("Sync");
+      files[m] = function (...args: any[]) {
+        const session = isSession(args[0]) && !m.startsWith("write") && !m.startsWith("append");
+        if (sync || session) { const by = frame(); if (by) count(row.ops, `${session ? "readSession" : m} <- ${by}`); }
+        return original.apply(this, args);
+      };
+    }
+    for (const m of ["readFile", "open"]) {
+      const original = files.promises[m];
+      files.promises[m] = function (...args: any[]) {
+        if (isSession(args[0])) { const by = frame(); if (by) count(row.ops, `readSession <- ${by}`); }
+        return original.apply(this, args);
+      };
+    }
+    for (const m of ["setTimeout", "setInterval"] as const) {
+      const original = globalThis[m] as any;
+      const tracked = (...args: any[]) => {
+        const timer = original(...args);
+        if (frame()) live.add(timer);
+        return timer;
+      };
+      for (const s of Object.getOwnPropertySymbols(original)) // util.promisify.custom
+        Object.defineProperty(tracked, s, Object.getOwnPropertyDescriptor(original, s)!);
+      (globalThis as any)[m] = (timers as any)[m] = tracked;
+    }
+    const by = () => { const context = als.getStore(); return frame() ?? (typeof context === "object" ? context.extension : undefined); };
+    const connect = net.Socket.prototype.connect as any;
+    net.Socket.prototype.connect = function (this: any, ...args: any[]) { const at = by(); if (at) count(row.network, at); return connect.apply(this, args); };
+    const fetch = globalThis.fetch;
+    globalThis.fetch = (...args) => { const at = by(); if (at) count(row.network, at); return fetch(...args); };
+    syncBuiltinESMExports();
+  }
+
+  function tag(extension: any) {
+    const get = extension.handlers.get.bind(extension.handlers);
+    // Unsubscribing needs the registered functions, so only tag the copy Pi dispatches.
+    extension.handlers.get = (event: string) => {
+      if (event === spec.drop) return undefined;
+      const list = get(event);
+      if (list && !Object.hasOwn(list, "slice")) Object.defineProperty(list, "slice", { value: () =>
+        Array.from(list as Function[], handler => (...args: unknown[]) => {
+          const context: Active = { extension: extension.path, event, running: true };
+          return als.run(context, () => {
+            ran.add(event);
+            const entry = row.handlers[event] ??= { n: 0, ms: 0, max: 0 };
+            entry.n++;
+            const from = performance.now() - overhead;
+            const done = () => {
+              const ms = performance.now() - overhead - from;
+              entry.ms += ms;
+              entry.max = Math.max(entry.max, ms);
+              context.running = false;
+            };
+            let result: any;
+            try { result = handler(...args); } catch (error) { done(); throw error; }
+            if (typeof result?.then !== "function") { done(); return result; }
+            return Promise.resolve(result).finally(done);
+          });
+        }) });
+      return list;
+    };
+  }
+
+  function observe() {
+    const { ExtensionRunner } = Pi as any;
+    const { bindCore, emit } = ExtensionRunner.prototype;
+    if (!bindCore || !emit) throw Error("unsupported Pi version: ExtensionRunner changed");
+    let runner: any;
+    ExtensionRunner.prototype.bindCore = function (...args: any[]) {
+      runner = this;
+      const own = this.extensions.filter((e: any) => inside(e.resolvedPath) || inside(e.path));
+      inventory.loaded = own.map((e: any) => e.path);
+      if (!spec.plain) own.forEach(tag);
+      return bindCore.apply(this, args);
+    };
+    ExtensionRunner.prototype.emit = async function (event: any) {
+      const result = await emit.call(this, event);
+      if (event.type !== "agent_settled") return result;
+      const own = (runner?.extensions ?? []).filter((e: any) => inside(e.resolvedPath) || inside(e.path));
+      for (const e of own) for (const name of e.handlers.keys()) seen.add(name);
+      inventory.events = [...seen].filter(name => !ran.has(name));
+      inventory.commands = own.flatMap((e: any) => [...e.commands.keys()]);
+      inventory.tools = own.flatMap((e: any) => [...e.tools.keys()]);
+      const expected = SCENARIOS[turn.scenario];
+      const problem = event.aborted ? "the reply was cancelled"
+        : turn.requests !== expected.requests ? `Pi made ${turn.requests} of ${expected.requests} model requests`
+        : turn.tools !== expected.tools ? `${turn.tools} of ${expected.tools} Bash commands worked${turn.failed && `: ${turn.failed}`}` : "";
+      send({ event: "settled", problem });
+      return result;
+    };
+  }
+
+  // How many things are alive. Pi's own short-lived ones differ between moments, so take the least.
+  async function alive() {
+    let least: Counts | undefined;
+    for (let i = 0; i < 6; i++) {
+      for (const timer of live) if (timer._destroyed) live.delete(timer);
+      const now: Counts = { timers: live.size };
+      now["event listeners"] = [process, process.stdin, process.stdout].reduce((n, emitter) =>
+        n + emitter.eventNames().reduce((m, e) => m + emitter.listenerCount(e as string), 0), 0);
+      for (const kind of process.getActiveResourcesInfo()) if (kind !== "Timeout" && kind !== "Immediate") count(now, kind);
+      least = least ? Object.fromEntries(Object.keys(least).map(k => [k, Math.min(least![k], now[k] ?? 0)])) : now;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return least;
+  }
+
+  // The parts of a request that every provider sends, in a fixed key order.
+  const canonical = (value: any): any => Array.isArray(value) ? value.map(canonical) : value && typeof value === "object"
+    ? Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])])) : value;
+  function inspect({ messages = [], ...rest }: any) {
+    const wire = messages.map(({ timestamp, usage, responseId, details, diagnostics, ...m }: any) => JSON.stringify(canonical(m)));
+    const other = JSON.stringify(canonical(rest));
+    row.footprint = Math.max(row.footprint, wire.filter((_: string, i: number) => messages[i].role === "system").join("").length + other.length);
+    if (previous) {
+      // Replacing only the end of the previous request, such as a reminder, costs almost nothing.
+      const at = previous.slice(0, -1).findIndex((m, i) => m !== wire[i]);
+      if (at >= 0) row.broken.push(`message ${at + 1} of ${previous.length} (${messages[at]?.role ?? "removed"})`);
+      else if (other !== previousRest) row.broken.push("the request's other fields");
+    }
+    previous = wire;
+    previousRest = other;
+  }
+
+  const faux = fauxProvider({ tokenSize: { min: 4, max: 4 }, models: [{ id: "bench", contextWindow: 1_000_000 }] });
+  // Real providers run the request hooks before the response hooks. The scripted one does the opposite.
+  const provider = faux.provider as any;
+  for (const m of ["stream", "streamSimple"]) {
+    const original = provider[m];
+    if (typeof original !== "function") throw Error(`unsupported Pi version: the scripted provider has no ${m}`);
+    provider[m] = function (model: unknown, context: unknown, options: any) {
+      return original.call(this, model, context, { ...options, onResponse: undefined, respond: options?.onResponse });
+    };
+  }
+  function script() {
+    const say = (message: any) => async (context: any, options: any, _state: unknown, model: unknown) => {
+      turn.requests++;
+      const request = { messages: context.messages };
+      const payload = await options?.onPayload?.(request, model) ?? request;
+      if (!spec.plain) inspect(payload);
+      await options?.respond?.({ status: 200, headers: {} }, model);
+      return message;
+    };
+    const step = () => reply(fauxToolCall("bash", { command: "echo ok" }), { stopReason: "toolUse" });
+    const messages = turn.scenario === "tools" ? [step(), step(), step(), reply("Done.")]
+      : [reply(turn.scenario === "stream" ? "A longer answer with several words. ".repeat(40) : "Done.")];
+    return messages.map(say);
+  }
+
+  observe();
+  if (!spec.plain) instrument();
+  process.on("unhandledRejection", reason => { row.errors.push(`unhandled rejection: ${String((reason as any)?.stack ?? reason).slice(0, 400)}`); });
+  process.on("exit", () => { writeFile(spec.exit, JSON.stringify(row.errors)); });
+  let input = "", load = performance.eventLoopUtilization(), charged = 0;
+  socket.on("data", async data => {
+    input += data;
+    const lines = input.split("\n");
+    input = lines.pop()!;
+    for (const line of lines) {
+      const { scenario, sample } = JSON.parse(line);
+      if (scenario) {
+        turn = { scenario, requests: 0, tools: 0, failed: "" };
+        send({ event: "ready" });
+        continue;
+      }
+      const done = row;
+      done.active = performance.eventLoopUtilization(load).active - (overhead - charged);
+      row = fresh();
+      const held = sample ? await alive() : undefined;
+      send({ event: "phase", ...done, alive: held, inventory, peakMiB: process.resourceUsage().maxRSS / 1024 });
+      load = performance.eventLoopUtilization();
+      charged = overhead;
+    }
+  });
+  socket.unref();
+  return {
+    faux, script, send,
+    reloaded() { previous = undefined; },
+    tool(event: any) {
+      if (!event.isError) turn.tools++;
+      else turn.failed ||= (event.result?.content ?? []).map((c: any) => c.text ?? "").join(" ").slice(0, 200);
+    },
+  };
+}
+
+const KEY = Symbol.for("pi-extcheck");
+export default function probe(pi: any) {
+  const state = ((globalThis as any)[KEY] ??= start()) as ReturnType<typeof start>;
+  pi.registerProvider(state.faux.provider);
+  pi.on("before_agent_start", () => { state.faux.setResponses(state.script()); });
+  pi.on("tool_execution_end", (event: any) => { state.tool(event); });
+  pi.on("session_start", (event: any, ctx: any) => {
+    state.reloaded();
+    ctx.ui.setWidget("extcheck", (tui: any) => ({ render: () => [`XC-READY:${tui.terminal.columns}`], invalidate() {} }));
+    state.send({ event: "start", reason: event.reason });
+  });
+}
