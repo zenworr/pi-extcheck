@@ -7,7 +7,7 @@ from pathlib import Path
 from .findings import (HISTORY, NOTICEABLE_MS, Sources, Stop, about, added_passes, cost_in_huge_session, history, new_errors, passes_of, plural,
                        reads_file, stop_if, trouble)
 from .sandbox import COMPILED
-from .sessions import small_entries
+from .sessions import session_file, small_entries
 
 # Longer than any sensible fixed limit an extension puts on its own reads would hide.
 SHORT, LONG = 2000, 16000
@@ -307,7 +307,7 @@ def judge(comparison, report):
 def start_times(sandbox, target, against):
     """Returns findings about the time to the first screen."""
     def launch(side, **options):
-        file = sandbox.work / f'sessions/launch-{side}/session.jsonl'
+        file = session_file(sandbox.work / f'sessions/launch-{side}')
         small_entries(file, 200)
         extensions = [target] if side == 'new' else [against] if against else []
         result = sandbox.run('launch', file, extensions, cache=sandbox.work / f'cache-launch-{side}', **options)
@@ -357,7 +357,7 @@ def usable(run, session, report, reference=None):
 
 
 def run_one(sandbox, name, extensions, entries, call=None):
-    file = sandbox.work / 'sessions' / name / 'session.jsonl'  # Its own copy: Pi appends to the session it opens.
+    file = session_file(sandbox.work / 'sessions' / name)  # Its own copy: Pi appends to the session it opens.
     small_entries(file, entries)
     return sandbox.run('check', file, extensions, count=True, call=call, cache=sandbox.work / f'cache-{name}')
 

@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from .findings import Stop, stop_if, trouble
 from .sandbox import shortage
-from .sessions import HUGE_HEAP_MIB, realistic_session, rewind
+from .sessions import HUGE_HEAP_MIB, realistic_session, rewind, session_file
 
 # Differences below the larger of these aren't worth reporting: absolute, relative.
 TOLERANCE = {'startup': (10, .03), 'typing': (.3, .2), 'reply': (5, .05), 'tools': (10, .05), 'cpu': (60, .03), 'memory': (15, .02)}
@@ -36,7 +36,7 @@ def bench(sandbox, target, against, report, size, pairs):
     print(f'Creating the {size} session…', file=sys.stderr)
     # All variants of a round at once, so that other load on the machine slows all of them. Not if they need much memory.
     together = 1 if heap or (os.cpu_count() or 1) < 8 else 3
-    files = {name: sandbox.work / 'sessions' / name / 'session.jsonl' for name in ('before', 'control', 'extension')}
+    files = {name: session_file(sandbox.work / 'sessions' / name) for name in ('before', 'control', 'extension')}
     reference = [against] if against else []
     # Not copies: a session records its directory, and Pi asks what to do if that is missing.
     entries = [realistic_session(file, size, sandbox.pi)['entries'] for file in files.values()][0]

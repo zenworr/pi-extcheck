@@ -43,7 +43,10 @@ def show_scenario(name, played, against):
     if not played:
         print(f'\n{name}: not measured')
         return
-    print(f"\n{name}: {played['grows']} ({plural(played['rounds'], 'round')})")
+    if not played['measured']:
+        print(f'\n{name}: went as planned')
+        return
+    print(f"\n{name}: {played['grows'] or 'nothing grows'} ({plural(played['rounds'], 'round')})")
     heads = [f"{run['size']:,}" + (f" {run['version']}" if against else '') for run in next(iter(played['measured'].values()))['runs']]
     print(f"  {'typical ms (longest block)':30}" + ''.join(f'{head:>20}' for head in heads))
     for what, measured in played['measured'].items():

@@ -48,8 +48,9 @@ export function standardScript(host: Host, call: Call): Script {
         host.send({ event: "quiet", done: quiet() });
       },
     },
-    answer({ session, main, messages }) {
-      if (main) return { message: answerMain() };
+    answer({ session, kind, messages }) {
+      if (kind === "other") return { message: reply("Done.") };
+      if (kind === "main") return { message: answerMain() };
       working.add(session);
       const { subagents } = counters.row;
       if (!subagents.includes(session)) subagents.push(session);
@@ -59,9 +60,9 @@ export function standardScript(host: Host, call: Call): Script {
     failed(error) { host.problem(`the scripted model failed: ${error}`); },
     sent(payload) { if (host.counting) requests.next(payload); },
     started() { requests.forget(); },
-    handled(event, session, main) {
+    handled(event, session, kind) {
       if (event.type === "agent_settled" && working.delete(session)) lastWork = performance.now();
-      if (!main || event.type !== "tool_execution_end") return;
+      if (kind !== "main" || event.type !== "tool_execution_end") return;
       const text = contentText(event.result?.content ?? []).slice(0, 200);
       if (turn.kind === "call") counters.row.answer ||= text;
       if (event.isError) turn.failed ||= text;

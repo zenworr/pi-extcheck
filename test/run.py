@@ -276,7 +276,7 @@ def unproven(d, check):
     scroll('/NOTHING/ on the screen', (r'/LIST 0 of \d+/', '/NOTHING/'))
     scroll('missing_tool failed', ('"fill"', '"missing_tool"'))
     scroll('the model script failed: broken', ('t.reply("Filled.")', '(() => { throw Error("broken"); })()'))
-    scroll('nothing was measured', ('await t.measure("scroll", 20, () =>', 'await (() =>'), ('fresh: true }));', 'fresh: true }))();'))
+    scroll('which was not measured', ('await t.measure("scroll", 20, () =>', 'await (() =>'), ('fresh: true }));', 'fresh: true }))();'))
     scroll('check failed: two', (run, run + ' t.check(1 > 2, "two");'))
     scroll('after exit', (run, '  exit() { throw Error("left behind"); },\n' + run))
     scroll('fill failed', (run, run + ' await t.prompt("Block");'), mode='terminate')

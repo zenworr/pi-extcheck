@@ -6,10 +6,11 @@ spec.json, from here to driver.py and the probe:
   count        patch Pi to count work. It makes Pi slower, so runs that measure time don't
   prime        save what was compiled, for the launches after this one
   gate         preview: a pipe. Pi waits for a byte before it loads the extension
-  session      the saved session Pi opens
+  session      the saved session Pi opens. project: the directory Pi works in
   extensions   path and roots of each
   call         check: the tool to call, its args, and how many times
-  scenario, size, timeout, swallowKeys, slowFrame, script, settings, builtin   for scenarios
+  scenario, size, timeout, swallowKeys, slowFrame, script                      for scenarios, and what they say about Pi:
+  settings, flags, env, builtin, model, trust, contextFiles, files, companions, parts, starting
   node, cli, nodeArgs, probe, socket, log                                      how to start
 
 result.json, from driver.py. Every field is always there:
@@ -27,6 +28,7 @@ result.json, from driver.py. Every field is always there:
 import contextlib, copy, hashlib, itertools, json, os, re, shutil, signal, subprocess, sys, threading
 from pathlib import Path
 
+from .sessions import project_of
 from .target import CheckFailed, cache_directory, exposes_home, outermost
 
 # More Pis at once would only slow each other down and spoil the times.
@@ -35,7 +37,7 @@ INSIDE = Path(__file__).resolve().parents[1] / 'sandbox'
 # Unix socket paths are limited to 108 bytes. /tmp is private to the sandbox.
 COMPILED = ('jiti', 'node-compile-cache')
 DEFAULTS = dict(count=False, prime=False, gate=None, socket='/tmp/xc.sock', call=None, scenario=None, size=0, timeout=300, swallowKeys=None, slowFrame=0,
-                script=None, settings={}, builtin=[])
+                script=None, settings={}, flags={}, env={}, builtin=[], model='bench', trust='deny', contextFiles=False, files={}, parts=1, starting=False)
 
 
 class Cancelled(Exception):
@@ -101,7 +103,7 @@ class Sandbox:
             if (self.saved / name).is_dir():
                 shutil.copytree(self.saved / name, place / name)
 
-    def run(self, mode, session, extensions=(), heap=None, cache=None, copies=None, **options):
+    def run(self, mode, session, extensions=(), heap=None, cache=None, copies=None, companions=(), **options):
         """One Pi of its own. With a cache directory, only the first launch compiles the extension. Files in `copies` replace the real ones."""
         room = self.work / f'run-{next(self.numbers)}-{mode}'
         box = room / 'box'
@@ -111,21 +113,22 @@ class Sandbox:
             (box / 'tmp').symlink_to(cache)
         else:
             self.create_cache(box / 'tmp')
-        spec = dict(DEFAULTS, mode=mode, session=str(session), node=str(self.pi.node), cli=str(self.pi.cli),
+        spec = dict(DEFAULTS, mode=mode, session=str(session), project=str(project_of(session)), node=str(self.pi.node), cli=str(self.pi.cli),
                     nodeArgs=[f'--max-old-space-size={heap}'] if heap else [], probe=str(INSIDE / 'probe.ts'), log=str(box / 'log.jsonl'),
-                    extensions=[dict(path=str(e.path), roots=[str(r) for r in e.roots]) for e in extensions], **options)
+                    extensions=[dict(path=str(e.path), roots=[str(r) for r in e.roots]) for e in extensions],
+                    companions=[str(c.path) for c in companions], **options)
         (box / 'spec.json').write_text(json.dumps(spec))
-        shown = [self.pi.node.parents[1], self.pi.modules, INSIDE, *(b for e in extensions for b in e.binds)]
+        shown = [self.pi.node.parents[1], self.pi.modules, INSIDE, *(b for e in (*extensions, *companions) for b in e.binds)]
         if spec['scenario']:
             shown += scenario_binds(Path(spec['scenario']).parent)
-        writable = [session.parent.parent if mode in ('scenario', 'session') else session.parent, *([cache] if cache else [])]
+        writable = [project_of(session), session.parents[1], *([cache] if cache else [])]
         try:
             with SLOTS:
-                result = self.launch(room, copies, outermost(shown), writable, None if spec['gate'] else 600 + spec['timeout'])
+                result = self.launch(room, copies, outermost(shown), writable, None if spec['gate'] else 600 + spec['timeout'] * spec['parts'])
         finally:
             if not self.keep:
                 shutil.rmtree(room, ignore_errors=True)
-        require_loaded(result, extensions)
+        require_loaded(result, extensions, companions, spec['builtin'])
         return result
 
     def launch(self, room, copies, shown, writable, limit):
@@ -164,7 +167,7 @@ def scenario_binds(place):
     return [place, *(p for p in above if p.is_dir())]
 
 
-def require_loaded(result, extensions):
+def require_loaded(result, extensions, companions, builtin):
     if missing := re.search(r'Cannot find (?:module|package) .{0,200}', (result['failed'] or '').replace('\n', ' ')):
         raise CheckFailed(f'the extension needs a file the check could not provide. {missing[0]}')
     if result['failed'] or not result['inventory']:
@@ -173,6 +176,10 @@ def require_loaded(result, extensions):
     for extension in extensions:
         if not any(file.is_relative_to(extension.path) for file in loaded):
             raise CheckFailed(f'{extension.path} did not load')
+    others = result['inventory']['companions']
+    loaded += [Path(file).resolve() for file in others if not file.startswith('builtin:')]
+    for name in [str(c.path) for c in companions if not any(file.is_relative_to(c.path) for file in loaded)] + [b for b in builtin if b not in others]:
+        raise CheckFailed(f'{name} did not load beside the extension')
 
 
 def shortage(work, heap):

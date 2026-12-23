@@ -20,7 +20,7 @@ export default {
   async run(t) {
     exited = t.home;
     t.check(readFileSync(`${t.project}/size.txt`, "utf8") === String(t.size) && existsSync(`${t.home}/agent/note.txt`), "files were created");
-    t.check(readFileSync(`${t.project}/session.jsonl`, "utf8").includes(`made for ${t.size}`), "the session script ran");
+    t.check(readFileSync(t.session, "utf8").includes(`made for ${t.size}`), "the session script ran");
     await t.prompt("Fill the list");
     const settled = t.prompt("Stream an answer");
     await t.arrived("gate", 1);

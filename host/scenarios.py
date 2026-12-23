@@ -8,8 +8,8 @@ from . import verdicts
 from .findings import (NOTICEABLE_MS, Sources, Stop, about, added_passes, cost_in_huge_session, history, new_errors, plural, reads_file,
                        stop_if, trouble)
 from .sandbox import COMPILED, shortage
-from .sessions import HUGE_ENTRIES, HUGE_HEAP_MIB, SIZES, realistic_session, rewind, small_entries
-from .target import CheckFailed, exposes_home
+from .sessions import HUGE_ENTRIES, HUGE_HEAP_MIB, SIZES, project_of, realistic_session, rewind, session_file, small_entries
+from .target import CheckFailed, exposes_home, find_extension
 
 DEFAULT_ENTRIES = 2000
 
@@ -37,13 +37,14 @@ class Scenario:
     limits: dict
     accept: list
     heap: int | None
+    files: list  # For each size
     options: dict  # For the sandbox
     slow: bool
 
 
-def read(sandbox, name, file):
-    """Loads a scenario in the sandbox and checks what it says about itself."""
-    session = sandbox.work / 'scenarios' / name / 'describe/session.jsonl'
+def read(sandbox, name, file, target, beside=()):
+    """Loads a scenario in the sandbox and checks what it says about itself. `beside`: more extensions, as {name given by the user: Target}."""
+    session = session_file(sandbox.work / 'scenarios' / name / 'describe')
     small_entries(session, 200)
     result = sandbox.run('describe', session, scenario=str(file))
     about = result['description']
@@ -52,16 +53,53 @@ def read(sandbox, name, file):
     if wrong := mistakes(about):
         raise Stop('unclear', 'The scenario is not valid', *wrong)
     pi, kind = about.get('pi', {}), about.get('session', DEFAULT_ENTRIES)
-    return Scenario(name, file, about['grows'], about['sizes'], kind, about.get('limits', {}), about.get('accept', []),
+    builtin, companions = others(pi.get('extensions', []), file, target, dict(beside), sandbox.pi)
+    return Scenario(name, file, about.get('grows'), about['sizes'], kind, about.get('limits', {}), about.get('accept', []),
                     pi.get('heapMiB') or (HUGE_HEAP_MIB if kind == 'huge' else None),
-                    dict(scenario=str(file), timeout=about.get('timeout', 120), settings=pi.get('settings', {}), builtin=pi.get('extensions', [])),
+                    about['files'], dict(scenario=str(file), timeout=about.get('timeout', 120), parts=about['parts'], starting=about['starting'],
+                                         builtin=builtin, companions=companions, model=pi['models'][0]['id'] if pi.get('models') else 'bench',
+                                         **{key: pi[key] for key in ('settings', 'flags', 'env', 'trust', 'contextFiles') if key in pi}),
                     about.get('slow', False))
 
 
+def others(names, file, target, beside, pi):
+    """The extensions to load beside the tested one. A scenario can't decide what else the sandbox shows, only the user can, using --with."""
+    builtin, companions = [name for name in names if name.startswith('builtin:')], dict(beside)
+    for name in names:
+        if name in builtin or name in beside:
+            continue
+        path = (file.parent / name).resolve()
+        if any(path == t.path for t in beside.values()):
+            continue
+        if name.startswith('npm:') or not any(path.is_relative_to(place) for place in (file.parent, *target.roots)):
+            raise Stop('unclear', 'The scenario needs another extension', f'Allow it with --with {name if name.startswith("npm:") else path}')
+        companions[name] = find_extension(path, pi)
+    return builtin, list(companions.values())
+
+
+PI_OPTIONS = {'settings', 'flags', 'env', 'extensions', 'models', 'trust', 'contextFiles', 'heapMiB'}
+
+
 def mistakes(about):
-    sizes, limits, wrong = about['sizes'], about.get('limits', {}), []
+    sizes, limits, pi, wrong = about['sizes'], about.get('limits', {}), about.get('pi', {}), []
     if not all(isinstance(s, (int, float)) for s in sizes) or not (len(sizes) == 1 or len(sizes) == 2 and sizes[0] < sizes[1]):
         wrong.append('sizes needs one number, or a small and a large one')
+    if len(sizes) == 2 and not about.get('grows'):
+        wrong.append('grows must say what is larger at the large size')
+    if unknown := set(pi) - PI_OPTIONS:
+        wrong.append(f'pi has an unknown {min(unknown)}')
+    if used := {'extensions', 'packages'} & set(pi.get('settings', {})):
+        wrong.append(f'settings.{min(used)} is not possible. Use pi.extensions')
+    if pi.get('trust', 'deny') not in ('ask', 'allow', 'deny'):
+        wrong.append('trust must be ask, allow or deny')
+    if not all(isinstance(m, dict) and m.get('id') for m in pi.get('models', [])):
+        wrong.append('Every model needs an id')
+    for name in {name for files in about['files'] for name in files}:
+        place, *rest = Path(name).parts or ['']
+        if place not in ('project', 'agent') or not rest or '..' in rest:
+            wrong.append(f'The name of the file {name} must start with project/ or agent/')
+        if place == 'agent' and rest[:1] in (['settings.json'], ['sessions']):
+            wrong.append(f"{name} can't be a file of the scenario. Use pi.settings or session")
     known = {'why', *(key for keys in verdicts.LIMITS.values() for key in keys)}
     for name, limit in limits.items():
         if not isinstance(limit, dict) or not limit.get('why'):
@@ -111,8 +149,8 @@ class Session:
     def of(file):
         with open(file, 'rb') as f:
             project = json.loads(f.readline()).get('cwd')
-        if project != str(file.parent):
-            raise Stop('unclear', 'The scenario is not valid', 'The session script must record the directory of the session as its cwd')
+        if project != str(project_of(file)):
+            raise Stop('unclear', 'The scenario is not valid', 'The session script must record its working directory as the cwd of the session')
         length = file.stat().st_size
         return Session(file, length, HUGE_ENTRIES if length > 50_000_000 else file.read_bytes().count(b'\n'))
 
@@ -132,7 +170,7 @@ class Runner:
         self.sessions = [self.create_session(i, size) for i, size in enumerate(scenario.sizes)]
 
     def create_session(self, index, size):
-        file, kind = self.place / f'session-{index}/project/session.jsonl', self.scenario.session
+        file, kind = session_file(self.place / f'session-{index}'), self.scenario.session
         if isinstance(kind, int):
             small_entries(file, kind)
         elif kind in SIZES:
@@ -141,41 +179,49 @@ class Runner:
             script = self.scenario.file.parent / kind
             if not script.is_file():
                 raise Stop('unclear', 'The scenario is not valid', f'There is no session script {kind}')
-            file.parent.mkdir(parents=True)
             if failed := self.sandbox.run('session', file, scenario=str(self.scenario.file), script=str(script), size=size)['failed']:
                 raise Stop('unclear', 'The session could not be created', failed)
+        # Runs start with what the script left, but the session itself can be too large to copy.
+        for place in (project_of(file), file.parent):
+            shutil.copytree(place, self.template(place), symlinks=True, ignore=lambda _, names: {file.name} & set(names) if place == file.parent else ())
         return Session.of(file)
+
+    @staticmethod
+    def template(place):
+        return place.parent / f'{place.name}.template' if place.name == 'project' else place.parents[1] / 'sessions.template'
 
     def clean(self, index):
         """Forgets what the last run left behind. Only compiled code stays."""
         session, file = self.sessions[index], self.sessions[index].file
         rewind(file, session.length)
-        for place, keep in ((file.parent, {file.name, 'node_modules', 'fixture.mjs'}), (file.parent.parent, {file.parent.name}),
-                            (self.caches[index], COMPILED)):
+        for place, keep in ((project_of(file), ()), (file.parent, {file.name}), (file.parents[1], {file.parent.name}), (self.caches[index], COMPILED)):
             for item in place.iterdir():
                 if item.name not in keep:
                     shutil.rmtree(item) if item.is_dir() and not item.is_symlink() else item.unlink()
+        for place in (project_of(file), file.parent):
+            shutil.copytree(self.template(place), place, symlinks=True, dirs_exist_ok=True)
 
     def run(self, index, extensions, **options):
         self.clean(index)
         return self.sandbox.run('scenario', self.sessions[index].file, extensions, heap=self.scenario.heap, cache=self.caches[index],
-                                size=self.scenario.sizes[index], **self.scenario.options, **options)
+                                size=self.scenario.sizes[index], files=self.scenario.files[index], **self.scenario.options, **options)
 
     def play(self, side, index, **options):
         """A run that has to work."""
         result = self.run(index, [self.versions[side]], **options)
-        stop_if(trouble(result, f'the scenario at size {self.scenario.sizes[index]:,}', 'the old version' if side == 'old' else None))
-        self.require_same_measurements(result['windows'])
+        # Errors first. They often explain why the scenario got stuck.
         if side == 'old':
             self.known_errors += result['errors']
         for error in new_errors(self.sources, result['errors'], self.known_errors) if side == 'new' else ():
             self.known_errors.append(error)
             self.findings.add('fail', 'Threw an error', error)
+        stop_if(trouble(result, f'the scenario at size {self.scenario.sizes[index]:,}', 'the old version' if side == 'old' else None))
+        self.require_same_measurements(result['windows'])
         return result
 
     def require_same_measurements(self, windows):
         kinds = {name: window['kind'] for name, window in windows.items() if window['samples']}
-        self.kinds = self.kinds or kinds
+        self.kinds = kinds if self.kinds is None else self.kinds
         if different := set(self.kinds.items()) ^ set(kinds.items()) or set(windows) - set(kinds):
             raise Stop('unclear', 'Not every run measured the same things', ', '.join(sorted({d if isinstance(d, str) else d[0] for d in different})))
 
@@ -305,9 +351,16 @@ def play(sandbox, scenario, target, against, report, rounds, proving, trusted):
         runner = Runner(sandbox, scenario, target, against, findings)
         log('counting')
         count_work(runner)
-        log('measuring')
         # A single round can be bad luck, and noise can hide the answer. More rounds settle most of it.
+        for name in set(scenario.limits) - set(runner.kinds):
+            findings.add('unclear', f'There is a limit for "{name}", which was not measured')
+        if not runner.kinds:  # It only checks what happens. Counting work has shown that.
+            findings.report_unused()
+            if proving:
+                prove(runner, {})
+            return dict(grows=scenario.grows, rounds=0, measured={})
         first, more = (1, 2) if scenario.slow else (rounds, rounds)
+        log('measuring')
         table = runner.measure(first, {})
         found = runner.judge(table)
         if any(v.level == 'unclear' or v.level == 'fail' and scenario.slow for v in found):
@@ -316,8 +369,6 @@ def play(sandbox, scenario, target, against, report, rounds, proving, trusted):
         for v in found:
             if v.level != 'ok':
                 findings.add(v.level, v.title, v.detail)
-        for name in set(scenario.limits) - set(table):
-            findings.add('unclear', f'There is a limit for "{name}", which was not measured')
         findings.report_unused()
         if proving and all(v.level == 'ok' for v in found):
             log('breaking it on purpose')

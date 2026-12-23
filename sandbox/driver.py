@@ -3,14 +3,12 @@
 Reads spec.json and writes result.json, both described in host/sandbox.py. Keys and clocks are here,
 outside Pi, so that a frozen Pi can't stop the clock. Runs with python3 -I and can't import neighbours.
 """
-import fcntl, json, os, pty, re, resource, select, signal, socket, statistics, struct, subprocess, termios, time
+import base64, fcntl, json, os, pty, re, resource, select, signal, socket, statistics, struct, subprocess, sys, termios, time
 
 ANSI = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]|\x1b[=>]')
-KEYS = dict(up='\x1b[A', down='\x1b[B', right='\x1b[C', left='\x1b[D', home='\x1b[H', end='\x1b[F',
-            pageUp='\x1b[5~', pageDown='\x1b[6~', enter='\r', escape='\x1b', tab='\t', backspace='\x7f', space=' ')
-CLEAR_INPUT, QUIT, BACKSPACE, SCROLL_TO_END = b'\x15', b'\x04', b'\x7f', b'\x1b[1;5F'
+CLEAR_INPUT, QUIT, BACKSPACE, PAGE_UP, SCROLL_TO_END = b'\x15', b'\x04', b'\x7f', b'\x1b[5~', b'\x1b[1;5F'
 DEVICE_QUERY = b'\x1b[c'
-WIDE, NARROW = 128, 92
+WIDE, NARROW, HIGH = 128, 92, 38
 IDLE = .5  # Seconds. host/check.py describes it
 now = time.monotonic
 
@@ -30,18 +28,27 @@ class Terminal:
         self.server = socket.socket(socket.AF_UNIX)
         self.server.bind(spec['socket'])
         self.server.listen(1)
-        self.link, self.pending, self.events = None, b'', []
         self.problems, self.log, self.exhausted, self.memory_check = [], spec['log'], False, 0
+        self.width, self.rows, self.fd, self.link = WIDE, HIGH, None, None
+        self.screen = None  # Scenarios want to look at it, see screen.py
+        self.heard, self.heard_at = lambda chunk: None, 0  # Called with everything Pi writes
+        self.start(spec)
+
+    def start(self, spec, part=0):
+        if self.fd is not None:
+            os.close(self.fd)
+        if self.link:
+            self.link.close()
+        self.link, self.pending, self.events = None, b'', []
         self.fd, slave = pty.openpty()
-        self.width = WIDE
         self.set_size(slave)
         self.started, self.buffer, self.unread = now(), bytearray(), b''
-        self.proc = subprocess.Popen(command(spec), cwd=f"{os.environ['HOME']}/project", stdin=slave, stdout=slave, stderr=slave,
-                                     env=environment(spec), start_new_session=True)
+        self.proc = subprocess.Popen(command(spec), cwd=spec['project'], stdin=slave, stdout=slave, stderr=slave,
+                                     env=environment(spec) | dict(XC_PART=str(part)), start_new_session=True)
         os.close(slave)
 
     def set_size(self, fd):
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 38, self.width, 0, 0))
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', self.rows, self.width, 0, 0))
 
     def problem(self, text, phase=None):
         """What didn't happen as planned. The run is then not a measurement."""
@@ -59,8 +66,13 @@ class Terminal:
 
     # The screen
 
+    @staticmethod
+    def plain(output):
+        return ANSI.sub(b'', output).decode(errors='replace')
+
     def text(self):
-        return ANSI.sub(b'', self.buffer).decode(errors='replace')
+        """What Pi has drawn since the buffer was cleared."""
+        return self.plain(self.buffer)
 
     def write(self, data):
         os.write(self.fd, data)
@@ -79,6 +91,10 @@ class Terminal:
             chunk = self.read()
             self.identify(chunk)
             self.buffer += chunk
+            self.heard_at = now()
+            if self.screen:
+                self.screen.pending += chunk
+            self.heard(chunk)
         if self.server in ready:
             self.link = self.server.accept()[0]
         elif self.link in ready:
@@ -134,11 +150,21 @@ class Terminal:
 
     def resize(self, timeout=60):
         """Switches to the other width. The same one again wouldn't redraw anything."""
-        self.width = WIDE + NARROW - self.width
+        return self.change_size(NARROW if self.width == WIDE else WIDE, self.rows, timeout)
+
+    def change_size(self, columns, rows, timeout=60):
+        """Returns the milliseconds until Pi has drawn everything again."""
+        if (columns, rows) == (self.width, self.rows):
+            raise Failed('the window already has this size')
+        self.width, self.rows = columns, rows
+        if self.screen:
+            self.screen.resize(columns, rows)
         def change():
             self.set_size(self.fd)
             os.kill(self.proc.pid, signal.SIGWINCH)
-        return self.timed(change, lambda: self.sees(f'XC-READY:{self.width}', 'a resize', timeout))
+        # The mark can be hidden behind an overlay, so ask the probe as well.
+        return self.timed(change, lambda: self.until(
+            lambda: any(e['event'] == 'size' and (e['columns'], e['rows']) == (columns, rows) for e in self.events), 'a resize', timeout))
 
     # The probe
 
@@ -161,17 +187,19 @@ class Terminal:
 
     def ready(self, settle=0):
         """Waits for the first screen. Returns the milliseconds since the launch."""
-        self.sees(f'XC-READY:{WIDE}', 'Pi to start', 180)
+        self.sees(f'XC-READY:{self.width}x', 'Pi to start', 180)
         elapsed = (now() - self.started) * 1000
         self.inventory = self.event('start')['inventory']
         self.rest(settle)
         return elapsed
 
-    def fill_prompt(self, text, timeout=60):
+    def fill_prompt(self, text, timeout=60, paste=False):
         self.write(CLEAR_INPUT)
         self.buffer.clear()
-        self.write(text.encode())
-        self.sees(text[:60], 'the prompt to appear', timeout)
+        self.write(f'\x1b[200~{text}\x1b[201~'.encode() if paste else text.encode())
+        # The editor breaks long lines, and shows long pastes only as a mark.
+        first = text.split('\n')[0][:60]
+        self.until(lambda: first in self.text() or paste and '[paste #' in self.text(), 'the prompt to appear', timeout)
 
     def prompt(self, text, script='reply'):
         """Sends a prompt that the standard model answers. Returns the milliseconds until Pi has settled."""
@@ -198,10 +226,12 @@ class Terminal:
             fields = f.read().rpartition(')')[2].split()
         return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
 
-    def quit(self, ask=False):
+    def quit(self, ask=False, wait_only=False):
         """Returns how many seconds it took."""
         before = now()
-        if ask:  # Whatever is open on the screen could take the keys.
+        if wait_only:
+            pass
+        elif ask:  # Whatever is open on the screen could take the keys.
             self.send('quit')
         else:
             self.write(CLEAR_INPUT)
@@ -224,29 +254,50 @@ class Terminal:
 
 def environment(spec):
     home = os.environ['HOME']
-    return dict(PATH=f"{os.path.dirname(spec['node'])}:/usr/bin:/bin", HOME=home, TMPDIR=f'{os.getcwd()}/tmp',
-                PI_CODING_AGENT_DIR=f'{home}/agent', PI_OFFLINE='1', TERM='xterm-256color', LANG='C.UTF-8', XC_SPEC=f'{os.getcwd()}/spec.json')
+    given = {name: value.replace('$HOME', home).replace('$PROJECT', spec['project']) for name, value in spec['env'].items()}
+    path = [*filter(None, [given.pop('PATH', '')]), os.path.dirname(spec['node']), '/usr/bin', '/bin']
+    return dict(dict(TERM='xterm-256color', LANG='C.UTF-8') | given, PATH=':'.join(path), HOME=home, TMPDIR=f'{os.getcwd()}/tmp',
+                PI_CODING_AGENT_DIR=f'{home}/agent', PI_OFFLINE='1', XC_SPEC=f'{os.getcwd()}/spec.json')
 
 
 def command(spec):
     """Creates Pi's settings and returns the command that starts it."""
     home = os.environ['HOME']
     agent = f'{home}/agent'
-    os.makedirs(f'{home}/project/.git')
-    os.makedirs(agent)
-    paths, packages = [e['path'] for e in spec['extensions']], []
+    os.makedirs(f"{spec['project']}/.git", exist_ok=True)
+    paths, packages = [*spec['companions'], *(e['path'] for e in spec['extensions'])], []
     if spec['mode'] == 'scenario':
-        # Where Pi keeps its sessions, so that tools can find this one.
-        os.symlink(os.path.dirname(os.path.dirname(spec['session'])), f'{agent}/sessions')
         # Subagents only get installed packages, not what -e loads.
         packages = [p for p in paths if os.path.isfile(f'{p}/package.json')]
-    with open(f'{agent}/settings.json', 'w') as f:
-        json.dump({'tuiMode': 'fullscreen', 'compaction': {'enabled': False}, 'retry': {'enabled': False},
-                   'cacheWarming': 'off', 'packages': packages, **spec['settings']}, f)
+    if not os.path.isdir(agent):  # Otherwise it's a later part of a scenario.
+        create_home(spec, agent, packages)
+    flags = [part for name, value in spec['flags'].items() for part in ([f'--{name}'] if value is True else [f'--{name}', str(value)] if value is not False else [])]
     loaded = [spec['probe'], *(p for p in paths if p not in packages), *spec['builtin']]
-    return [spec['node'], *spec['nodeArgs'], spec['cli'], '--offline', '--session', spec['session'], '--no-approve', '--no-context-files',
-            '--no-skills', '--no-mcp', *(arg for path in loaded for arg in ('-e', path)),
-            '--provider', 'faux', '--model', 'bench', '--api-key', 'not-a-key']
+    return [spec['node'], *spec['nodeArgs'], spec['cli'], '--offline', '--session', spec['session'], *TRUST[spec['trust']],
+            *([] if spec['contextFiles'] else ['--no-context-files']), '--no-skills', '--no-mcp', *flags, *(arg for path in loaded for arg in ('-e', path)),
+            '--provider', 'faux', '--model', spec['model'], '--api-key', 'not-a-key']
+
+
+TRUST = dict(deny=['--no-approve'], allow=['--approve'], ask=[])
+
+
+def create_home(spec, agent, packages):
+    os.makedirs(agent)
+    # Where Pi keeps its sessions, so that tools can find this one.
+    os.symlink(os.path.dirname(os.path.dirname(spec['session'])), f'{agent}/sessions')
+    for name, content in spec['files'].items():
+        place, _, rest = name.partition('/')
+        file = os.path.join(dict(project=spec['project'], agent=agent)[place], rest)
+        os.makedirs(os.path.dirname(file), exist_ok=True)
+        with open(file, 'wb') as f:
+            data = content.encode() if isinstance(content, str) else base64.b64decode(content['base64'])
+            f.write(data)
+        if data[:2] == b'#!':
+            os.chmod(file, 0o755)
+    settings = f'{agent}/settings.json'
+    own = {'tuiMode': 'fullscreen', 'compaction': {'enabled': False}, 'retry': {'enabled': False}, 'cacheWarming': 'off', 'packages': packages}
+    with open(settings, 'w') as f:
+        json.dump({**own, **spec['settings']}, f)
 
 
 def check(t, spec, result):
@@ -348,37 +399,6 @@ def describe(t, spec, result):
     result['description'] = t.event('described', 120)['scenario']
 
 
-class Typing:
-    """Edits the prompt ten times a second. A long freeze costs every edit that was due in it."""
-
-    def __init__(self, scroll):
-        self.scroll, self.due, self.count = scroll, now() + .1, 0
-        self.edits, self.resizes, self.scrolls, self.delays = [], [], [], []
-
-    def catch_up(self):
-        end = now()
-        while self.due <= end:
-            self.delays.append((end - self.due) * 1000)
-            self.due += .1
-
-    def edit(self, t, timeout):
-        self.count += 1
-        text = f'q{self.count:04d}x'
-        self.edits += [t.paint(text.encode(), text, timeout), t.paint(BACKSPACE + b'z', text[:-1] + 'z', timeout)]
-        t.write(CLEAR_INPUT)
-        if self.count % 8 == 2:
-            self.resizes.append(t.resize(timeout))
-        if self.scroll and self.count % 3 == 1:
-            self.scrolls.append(t.timed(lambda: t.write(KEYS['pageUp'].encode()), lambda: t.until(
-                lambda: self.scroll.search(t.text()), f'/{self.scroll.pattern}/ after paging up', timeout)))
-            t.write(SCROLL_TO_END)
-        self.catch_up()
-
-    def finish(self):
-        self.catch_up()
-        return dict(samples=self.edits, scrolls=self.scrolls, longest=self.edits + self.resizes + self.scrolls + self.delays)
-
-
 def regex(pattern):
     """A JavaScript pattern, for text."""
     source = re.sub(r'\(\?<(?![=!])', '(?P<', pattern['source'])
@@ -387,91 +407,6 @@ def regex(pattern):
         return re.compile(source, re.A | flags)
     except re.error as error:
         raise Failed(f"/{pattern['source']}/ doesn't work in Python: {error}") from None
-
-
-class Stage:
-    """Does what a scenario inside Pi asks for, and types in between."""
-
-    def __init__(self, t, spec):
-        self.t, self.timeout, self.typing, self.shown = t, spec['timeout'], None, set()
-        self.unarmed = not spec['extensions']  # --prove: one failure is all it has to show.
-        self.freeze = 60 if spec['nodeArgs'] else 5  # A huge session can block Pi for long.
-        self.patience = 3 if spec['swallowKeys'] or not spec['extensions'] else min(30, self.timeout)
-
-    def play(self):
-        """Returns what the scenario measured."""
-        t, end = self.t, now() + self.timeout
-        heartbeat = now() + 1
-        t.send('run')
-        while not (finished := t.take('finished')):
-            if request := t.take('do'):
-                self.answer(request)
-                heartbeat = now() + 1
-            elif self.typing and now() >= self.typing.due:
-                self.typing.edit(t, self.timeout)
-            elif not self.typing and now() > heartbeat:  # Typing notices a freeze itself.
-                require_life(t, 'It was busy with the scenario', self.freeze)
-                heartbeat = now() + 1
-                if self.unarmed and t.logged()[1]:
-                    raise Failed('the scenario failed without the extension, as it should')
-            elif now() > end:
-                raise Failed(f'the scenario did not finish within {self.timeout} seconds')
-            else:
-                t.pump()
-        return finished
-
-    def answer(self, request):
-        before = now()
-        try:
-            answer = getattr(self, 'do_' + request['do'])(**request['args']) or {}
-        except Frozen:
-            raise
-        except Failed as error:
-            require_life(self.t, error)
-            answer = dict(error=str(error))
-        if self.typing:  # It couldn't type meanwhile. Pi's own clock still notices a freeze.
-            self.typing.due += now() - before
-        self.t.send('answer', id=request['id'], **answer)
-
-    def find(self, pattern, fresh=False):
-        rx = regex(pattern)
-        def look():
-            found = next((m[0] for m in rx.finditer(self.t.text()) if not fresh or m[0] not in self.shown), None)
-            self.shown.add(found)
-            return found is not None
-        what = f"/{pattern['source']}/ on the screen"
-        try:
-            self.t.until(look, what, min(5, self.patience))
-        except Failed as error:
-            require_life(self.t, error)
-            end = now() + self.patience - 5
-            while now() < end:  # As long as Pi is working on something.
-                before = self.t.used()
-                try:
-                    return self.t.until(look, what, min(3, end - now()))
-                except Failed:
-                    require_life(self.t, error)
-                    if self.t.used() - before < .6:
-                        break
-            raise error from None
-
-    def do_prompt(self, text):
-        self.t.fill_prompt(text, self.patience)
-        self.t.write(b'\r')
-
-    def do_press(self, key, shows, fresh):
-        data = chr(ord(key[5]) - 96) if re.fullmatch('ctrl[+][a-z]', key) else KEYS.get(key, key)
-        return dict(ms=self.t.timed(lambda: self.t.write(data.encode()), lambda: self.find(shows, fresh)))
-
-    def do_see(self, shows):
-        self.find(shows)
-
-    def do_type(self, scroll=None):
-        self.typing = Typing(scroll and regex(scroll))
-
-    def do_stop_typing(self):
-        typing, self.typing = self.typing, None
-        return typing.finish()
 
 
 def require_life(t, error, timeout=5):
@@ -485,24 +420,16 @@ def require_life(t, error, timeout=5):
 
 
 def scenario(t, spec, result):
-    t.ready()
-    t.ask('calm', 'calm', patience=200)
-    try:
-        finished = Stage(t, spec).play()
-    except Frozen:
-        raise
-    except Failed as error:
-        require_life(t, error)
-        t.problem(str(error))
-        return
-    result.update({key: finished[key] for key in ('windows', 'after', 'inventory', 'keysMissed')})
-    if not t.logged()[1]:  # Otherwise, unfinished work could keep Pi from quitting. That wouldn't be a finding.
-        result['quit'] = t.quit(ask=True)
+    # Only here, because the other modes are faster without. Python's -I needs to be told where they are.
+    sys.modules['driver'] = sys.modules[__name__]
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import stage
+    stage.play(t, spec, result)
 
 
 def generate_session(spec):
     """Runs the scenario's own session script."""
-    done = subprocess.run([spec['node'], spec['script'], spec['session'], str(spec['size'])], cwd=os.path.dirname(spec['session']),
+    done = subprocess.run([spec['node'], spec['script'], spec['session'], str(spec['size'])], cwd=spec['project'],
                           env=environment(spec), capture_output=True, text=True)
     if done.returncode or not os.path.isfile(spec['session']):
         return f'the session script failed: {done.stderr[-600:]}'

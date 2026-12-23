@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from .check import LONG, plain_run
 from .findings import Sources, added_passes, history, new_errors, passes_of
-from .sessions import small_entries
+from .sessions import project_of, session_file, small_entries
 from .target import CheckFailed, find_extension
 
 
@@ -57,12 +57,12 @@ class Parked:
 
     def __init__(self, sandbox, target, place, pool):
         self.target, self.manifest, self.sandbox = target, manifest(target), sandbox.fork()
-        file = place / 'project/session.jsonl'
+        file = session_file(place)
         small_entries(file, LONG)
         # A mounted directory shows changes, but a mounted file stays the old one when an editor replaces it.
         self.copies = {path: place / 'copies' / path.relative_to('/') for path in target.binds if path.is_file()}
         self.copy_files()
-        gate = file.parent / 'gate'
+        gate = project_of(file) / 'gate'
         os.mkfifo(gate)
         self.gate = os.open(gate, os.O_RDWR)  # Open on this side, so that neither side has to wait for the other.
         self.job = pool.submit(self.sandbox.run, 'preview', file, [target], count=True, copies=place / 'copies', gate=str(gate))

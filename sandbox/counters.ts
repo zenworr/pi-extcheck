@@ -39,7 +39,7 @@ function keepSymbols(from: any, to: any) {
   return to;
 }
 
-export function createCounters({ session, inside }: { session: string; inside(path: string): boolean }) {
+export function createCounters({ session, inside }: { session(): string; inside(path: string): boolean }) {
   let row = emptyRow();
   const context = new AsyncLocalStorage<Active | string>();
   const raised = new Set<string>(); // Events that some handler has received
@@ -108,7 +108,7 @@ export function createCounters({ session, inside }: { session: string; inside(pa
 
   /** Synchronous file access, and reads of the session file. Opening it is fine, and so is reading its end. */
   function countFiles() {
-    const files = fs as any, isSession = (path: unknown) => String(path) === session;
+    const files = fs as any, isSession = (path: unknown) => String(path) === session();
     const readWhole = (by = caller()) => { if (by) add(row.ops, "readSession", by); };
     for (const m of ["readdirSync", "statSync", "writeFileSync", "appendFileSync"]) {
       const original = files[m];

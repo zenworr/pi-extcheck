@@ -27,6 +27,7 @@ def arguments(argv):
     parser.add_argument('--times', type=int, default=1, metavar='N', help='make N of these calls at once')
     parser.add_argument('--scenario', metavar='NAME', action='append', help="run only this scenario from the extension's extcheck/ directory. Can be repeated")
     parser.add_argument('--scenarios', metavar='DIR', help='take the scenarios from another directory')
+    parser.add_argument('--with', dest='beside', metavar='EXTENSION', action='append', default=[], help='load this extension too in scenarios. Can be repeated')
     parser.add_argument('--list', action='store_true', help='list the scenarios')
     parser.add_argument('--prove', action='store_true', help='also break each scenario on purpose, to show that it notices')
     parser.add_argument('--bench', choices=SIZES, help='measure time instead of counting work: normal, big (583 MB) or huge (4.1 GB) session')
@@ -53,9 +54,10 @@ def arguments(argv):
 
 def play_scenarios(args, sandbox, target, against, report, found):
     played, skipped = {}, []
+    beside = {given: find_extension(given, sandbox.pi) for given in args.beside} if args.scenario or found else {}
     for name in args.scenario or found:
         try:
-            scenario = scenarios.read(sandbox, name, found[name])
+            scenario = scenarios.read(sandbox, name, found[name], target, beside)
         except Stop as stop:
             level, title, *details = stop.args
             report.add(level, f'{name}: {title}', *details)

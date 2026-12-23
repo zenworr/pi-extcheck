@@ -8,7 +8,7 @@ from host import check, verdicts
 from host.bench import compare
 from host.findings import Report, Sources, Stop, new_errors, trouble
 from host.scenarios import Findings, Runner, Scenario, Session, count_work, mistakes, prove
-from host.sessions import rewind, small_entries
+from host.sessions import rewind, session_file, small_entries
 from host.target import CheckFailed, Target, imported
 
 ROW = dict(ops={}, programs={}, cost={}, network={}, handlers={}, frames=0, active=0, freeze=0, requests=1, subagents=[], answer='',
@@ -190,10 +190,11 @@ class ScenarioVerdicts(unittest.TestCase):
         self.assertEqual(m.typical('new', 0), [92.5])
 
     def test_mistakes_in_a_scenario(self):
-        good = dict(sizes=[1, 2], limits=dict(x=dict(growthMs=1, why='.')), accept=[dict(finding='a', why='.')])
+        good = dict(sizes=[1, 2], grows='items', files=[{'project/a': '', 'agent/b': ''}, {}], limits=dict(x=dict(growthMs=1, why='.')), accept=[dict(finding='a', why='.')])
         self.assertEqual(mistakes(good), [])
         for bad in (dict(sizes=[2, 1]), dict(sizes=[1]), dict(limits=dict(x=dict(ms=1))), dict(limits=dict(x=dict(growthMS=1, why='.'))), dict(accept=[dict(finding='a')]),
-                    dict(limits=dict(x=5)), dict(accept=['a']), dict(sizes=['1', '2'])):
+                    dict(limits=dict(x=5)), dict(accept=['a']), dict(sizes=['1', '2']), dict(grows=None), dict(pi=dict(flag=1)), dict(pi=dict(trust='yes')), dict(pi=dict(settings=dict(packages=[]))),
+                    dict(pi=dict(models=[{}])), dict(files=[{'a': ''}]), dict(files=[{'project/../a': ''}]), dict(files=[{'agent/settings.json': ''}])):
             self.assertEqual(len(mistakes({**good, **bad})), 1, bad)
 
 
@@ -209,7 +210,7 @@ class FakeRunner(Runner):
     """Answers from a function of side, size index and options instead of starting Pi."""
 
     def __init__(self, answer, old=False, accept=(), trusted=True):
-        self.scenario = Scenario('s', None, 'items', [1, 2], 0, {}, accept, None, {}, False)
+        self.scenario = Scenario('s', None, 'items', [1, 2], 0, {}, accept, None, [{}, {}], {}, False)
         self.report, self.answer, self.last, self.kinds, self.known_errors = Report(), answer, 1, None, []
         self.findings = Findings(self.report, self.scenario, trusted)
         self.versions = {'new': target(), **({'old': target('old')} if old else {})}
@@ -294,7 +295,7 @@ class Files(unittest.TestCase):
         self.d = Path(place.name).resolve()
 
     def test_rewind_never_follows_a_link(self):
-        file, outside = self.d / 's/session.jsonl', self.d / 'outside'
+        file, outside = session_file(self.d / 's'), self.d / 'outside'
         small_entries(file, 20)
         length = file.stat().st_size
         with open(file, 'a') as f:

@@ -10,13 +10,26 @@ SIZES = {'normal': 0, 'big': 256, 'huge': 1800}
 HUGE_ENTRIES, HUGE_HEAP_MIB = 467_000, 8192
 
 
+def session_file(place):
+    """Creates the directories of a test: place/project, where Pi works, and place/sessions, in Pi's own layout."""
+    project = place / 'project'
+    project.mkdir(parents=True, exist_ok=True)
+    file = place / 'sessions' / f"--{str(project)[1:].replace('/', '-').replace(':', '-')}--" / 'session.jsonl'
+    file.parent.mkdir(parents=True, exist_ok=True)
+    return file
+
+
+def project_of(file):
+    return file.parents[2] / 'project'
+
+
 def realistic_session(file, size, pi):
     """Long replies, tool results and compactions, as in real use."""
-    file.parent.mkdir(parents=True, exist_ok=True)
-    # It imports Pi's packages, so run it from a directory that resolves them.
-    (file.parent / 'node_modules').symlink_to(pi.modules)
-    script = shutil.copy(FIXTURE, file.parent)
-    done = subprocess.run([pi.node, script, file, str(SIZES[size]), '0'], cwd=file.parent, capture_output=True, text=True,
+    # It imports Pi's packages, so put it where they resolve.
+    place = file.parents[2]
+    (place / 'node_modules').symlink_to(pi.modules)
+    script = shutil.copy(FIXTURE, place)
+    done = subprocess.run([pi.node, script, file, str(SIZES[size]), '0'], cwd=project_of(file), capture_output=True, text=True,
                           env=dict(os.environ, PATH=f"{pi.node.parent}:{os.environ['PATH']}"))
     if done.returncode:
         raise CheckFailed(f'cannot create the test session: {done.stderr[-600:]}')
@@ -51,8 +64,7 @@ def small_body(count):
 
 def small_entries(file, count):
     """Many small entries behind a compaction: long history, tiny context."""
-    file.parent.mkdir(parents=True, exist_ok=True)
-    head = dict(timestamp='2026-01-01T00:00:00.000Z', type='session', version=3, id='00000000-0000-4000-8000-000000000000', cwd=str(file.parent))
+    head = dict(timestamp='2026-01-01T00:00:00.000Z', type='session', version=3, id='00000000-0000-4000-8000-000000000000', cwd=str(project_of(file)))
     file.write_text(json.dumps(head) + '\n' + small_body(count))
 
 
