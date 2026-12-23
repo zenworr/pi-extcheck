@@ -77,7 +77,7 @@ export default {
 
 - **Two sizes show what gets slower.** Every round runs both. By default one action may take 16 ms longer at the large size, and nothing may block Pi for over 500 ms. With one size, set absolute limits. Limits need a reason.
 - **Keys and the clock are outside Pi**, so a frozen Pi can't stop the clock. Counting and timing are separate runs.
-- **What wasn't proven to happen isn't a pass.** A failed tool call, a reply that ends in an error, a missing screen, a failed `t.check`, a forgotten `await` or a limit without a measurement makes the result inconclusive. A crash or hang is a problem.
+- **What wasn't proven to happen isn't a pass.** A failed tool call, a reply that ends in an error, a missing screen, a failed `t.check`, an operation still pending when `run` returns or a limit without a measurement makes the result inconclusive. A crash or hang is a problem.
 - **`--prove` breaks things on purpose.** It removes the extension, swallows the measured keys and slows down redraws. If the scenario doesn't notice, it measures something else. Run it when you write or change one.
 - **The general checks also apply**: passes over the history, errors, and redraws that go on afterwards. `accept` can excuse a known cost with a reason. It stays in the report, and `npm:` packages can't excuse themselves.
 
@@ -86,8 +86,8 @@ export default {
 | | |
 |---|---|
 | **Model** | Text, thinking, tool calls whole or in pieces, errors to retry, token usage, several models, replies you hold open and continue. `kind` tells the main session, subagents and an extension's own questions apart |
-| **Prompts** | `t.prompt` takes prompts and commands, also `/new`, `/reload` and `/compact`, and waits until all they caused is over. Say `{ ends: "aborted" }` if a reply should be cancelled. `t.settle` waits for replies nobody typed a prompt for |
-| **Keyboard** | `t.press("ctrl+shift+x")` with Pi's key names, `t.write` for mouse input and pastes |
+| **Prompts** | `t.prompt` takes prompts and commands, also `/new`, `/reload` and `/compact`, and waits for Pi to go idle. Overlapping prompts share the replies that finish while they wait. Say `{ ends: "aborted" }` if a reply should be cancelled. `t.settle` waits for one reply outside a prompt, for example after a shortcut |
+| **Keyboard** | `t.press("ctrl+shift+x")` with Pi's key names, or `t.press` with the literal terminal sequence for mouse input or a paste |
 | **Screen** | `t.sees`, `t.gone`, and `t.screen()` for positions and colours. `t.output` finds notifications, titles and bells. `t.resize` changes the window |
 | **Before Pi starts** | Files, settings, flags, environment, a session script, more extensions. `starting` answers dialogs that come before the first screen, such as project trust |
 | **Restarts** | `run: [first, second]` quits Pi in between and starts it again with the same files and session |
@@ -99,9 +99,13 @@ Some things need no function of their own:
 
 - **Programs** such as `git`, `gh` or `xclip`: put a script that starts with `#!` in `files` and its directory in `env: { PATH: "$PROJECT/bin" }`. The real `git` works too.
 - **Web services**: there is no network. Replace `fetch` in a small extension of your own, listed under `pi.extensions`, or serve a Unix socket.
-- **Events**: `t.event("turn_end")` waits for one without the cost of a listener. Call it before the action.
+- **Synchronization**: wait for visible changes with `t.sees` or `t.gone`. To pause a model request, use `await t.until("ready")` in `model`, then `await t.arrived("ready")` and `t.signal("ready")` in `run`.
 
 Extensions from outside the package need `--with PATH` on the command line, so that a scenario can't decide what the sandbox shows.
+
+`t.measure` times presses with `shows` or `gone`, not the setup around them. Without such presses it times the whole step. Use a distinctive match: `shows` looks at redrawn lines, not individual changed characters. The screen tracks normal Pi output, not every intermediate frame or complex emoji sequence.
+
+The large size is the reference for history costs. Both sizes are timed and compared for growing entry lookups. Between runs the project is restored and appends to the session are discarded. In-place rewrites of existing session entries aren't isolated.
 
 Tips: grow the content through real tool calls. Let every sample do the same work, for example with a reply you continue yourself (`t.stream`, `t.delta`) instead of one that streams on its own. Mark heavy scenarios `slow`, so that they only run when named. Check that a scenario fails on the version before a fix you know.
 
@@ -131,4 +135,4 @@ Linux with unprivileged user namespaces, Python 3.11 or newer and Pi 1.11. It co
 
 `pi-extcheck` reads the arguments. `host/` runs outside the sandbox: it plans the runs and judges the results. `sandbox/` runs inside: `driver.py` owns the terminal and the clock, `stage.py` does what a scenario asks for, and `probe.ts` is loaded into Pi. They exchange `spec.json` and `result.json`, described in [`host/sandbox.py`](host/sandbox.py). A new rule of the standard check is one function in [`host/check.py`](host/check.py).
 
-`test/logic.py` tests the rules with made-up results, in under a second. `test/run.py` runs the checker on 40 small extensions with a known result, on a few package layouts, on scenarios that use every feature, and on scenarios that are broken in different ways. It takes about 40 seconds with 24 threads and a few minutes with 8. `test/run.py NAME...` runs only some of them. Some findings depend on time, so a test that fails is repeated alone, and the output says so.
+`test/logic.py` tests the rules with made-up results, in under a second. `test/run.py` runs the checker on 40 small extensions with a known result, on a few package layouts, on example scenarios, and on scenarios that are broken in different ways. It takes about 40 seconds with 24 threads and a few minutes with 8. `test/run.py NAME...` runs only some of them. Some findings depend on time, so a test that fails is repeated alone, and the output says so.

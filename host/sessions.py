@@ -93,16 +93,3 @@ def rewind(file, length):
         os.ftruncate(fd, length)
     finally:
         os.close(fd)
-
-
-def remove(path):
-    """Deletes a file or directory, also one that was made read-only. Never follows links."""
-    if path.is_symlink() or not path.is_dir():
-        path.unlink(missing_ok=True)
-        return
-    try:
-        shutil.rmtree(path)
-    except PermissionError:
-        for place, _, _ in os.walk(path):
-            os.chmod(place, 0o700)
-        shutil.rmtree(path)

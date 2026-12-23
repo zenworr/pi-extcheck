@@ -61,7 +61,7 @@ async function start() {
   }
   const isMain = (session: string) => kindOf(session) === "main";
   const counters = createCounters({ session: () => runtime?.session.sessionFile ?? spec.session, inside });
-  const inventory = { loaded: [] as string[], companions: [] as string[], events: [] as string[], commands: [] as string[], tools: [] as string[] };
+  const inventory = { loaded: [] as string[], events: [] as string[], commands: [] as string[], tools: [] as string[] };
   const host: Host = { counters, counting: spec.count, slowFrame: 0, inventory, send, problem: text => log("problem", text),
     main: { get session() { return runtime.session; }, prompts } };
   let quit = () => {}, size = { columns: 0, rows: 0 };
@@ -70,7 +70,7 @@ async function start() {
   let script: Script;
   if (spec.scenario) {
     const { describeScenario, loadScenario, scenarioScript } = await import("./scenario.ts"), scenario = await loadScenario(spec.scenario);
-    if (spec.mode === "describe") send({ event: "described", scenario: await describeScenario(scenario) });
+    if (spec.mode === "describe") send({ event: "described", scenario: describeScenario(scenario) });
     script = scenarioScript(scenario, spec, host);
   } else {
     if (spec.prime) await import("./scenario.ts");
@@ -81,24 +81,23 @@ async function start() {
   observe();
   if (spec.count || spec.mode === "scenario") counters.watchFreezes();
   if (spec.count) counters.install();
-  process.on("unhandledRejection", reason => (reason as any)?.ofScenario ? log("problem", String((reason as Error).message)) : log("error", `unhandled rejection: ${String((reason as any)?.stack ?? reason).slice(0, 400)}`));
+  process.on("unhandledRejection", reason => log("error", `unhandled rejection: ${String((reason as any)?.stack ?? reason).slice(0, 400)}`));
   process.on("exit", () => script.exit?.());
 
   /** Calls `then` after a method. */
-  function after(prototype: any, method: string, then: (self: any, result: any, args: any[]) => void) {
+  function after(prototype: any, method: string, then: (self: any, result: any) => void) {
     const original = prototype[method];
     if (!original) throw unsupported(`${method} is missing`);
     prototype[method] = function (...args: any[]) {
       const result = original.apply(this, args);
-      then(this, result, args);
+      then(this, result);
       return result;
     };
   }
 
   function observe() {
-    const { AgentSession, AgentSessionRuntime, ExtensionRunner, InteractiveMode } = Pi as any;
+    const { AgentSession, AgentSessionRuntime, ExtensionRunner, InteractiveMode, ModelRegistry } = Pi as any;
     after(AgentSessionRuntime.prototype, "setRebindSession", self => { runtime = self; });
-    if (spec.scenario) followPrompts(AgentSession.prototype);
     after(AgentSession.prototype, "prompt", (self, work) => {
       if (!isMain(self.sessionId)) return;
       prompts.add(work);
@@ -107,130 +106,39 @@ async function start() {
     });
     if (script.submitted) after(InteractiveMode.prototype, "setupEditorSubmitHandler", ({ defaultEditor }) => {
       const { onSubmit } = defaultEditor;
-      defaultEditor.onSubmit = (text: string) => script.submitted!(text, () => onSubmit(text));
+      defaultEditor.onSubmit = (text: string) => {
+        const work = onSubmit(text);
+        script.submitted!(work);
+        return work;
+      };
     });
-    if (spec.scenario) observeMore();
-    // Extensions don't get these.
-    if (spec.scenario) after(AgentSession.prototype, "_emit", (self, _, [event]) => {
-      if (/^(compaction|auto_retry|summarization|bash|queue)_/.test(event.type)) script.handled(event, self.sessionId, kindOf(self.sessionId));
-    });
-    const { bindCore, emit, emitError, emitMessageEnd } = ExtensionRunner.prototype;
-    if (!bindCore || !emit || !emitError || !emitMessageEnd) throw unsupported("ExtensionRunner has changed");
-    const own = (runner: any) => runner.extensions.filter((e: any) => inside(e.resolvedPath) || inside(e.path));
+    for (const method of ["stream", "streamSimple", "complete"]) {
+      const original = ModelRegistry.prototype[method];
+      if (!original) throw unsupported(`ModelRegistry.${method} is missing`);
+      ModelRegistry.prototype[method] = function (model: any, context: any, options: any) { return original.call(this, model, context, { ...options, [DIRECT]: true }); };
+    }
+    observeExtensions(ExtensionRunner.prototype);
+  }
+
+  function observeExtensions(runner: any) {
+    const { bindCore, emit, emitError, emitMessageEnd, getShortcuts } = runner;
+    if (!bindCore || !emit || !emitError || !emitMessageEnd || !getShortcuts) throw unsupported("ExtensionRunner has changed");
+    const own = (self: any) => self.extensions.filter((e: any) => inside(e.resolvedPath) || inside(e.path));
     const registered = new Set<string>();
-    ExtensionRunner.prototype.bindCore = function (...args: any[]) {
+    runner.bindCore = function (...args: any[]) {
       if (!this.sessionManager) throw unsupported("ExtensionRunner has no sessionManager");
       const session = this.sessionManager.getSessionId();
       first ??= session;
       agents.add(session);
-      if (isMain(session)) inventory.companions = this.extensions.filter((e: any) => !own(this).includes(e)).map((e: any) => e.resolvedPath ?? e.path);
       if (isMain(session)) inventory.loaded = own(this).map((e: any) => e.path);
       if (spec.count) own(this).forEach(counters.tag);
-      if (spec.scenario) this.extensions.forEach(watchFirst);
       return bindCore.apply(this, args);
     };
-    ExtensionRunner.prototype.emitError = function (error: any) {
+    runner.emitError = function (error: any) {
       log("error", `${error.extensionPath}: ${error.event}: ${error.error}`.slice(0, 500));
       return emitError.call(this, error);
     };
-    ExtensionRunner.prototype.emitMessageEnd = async function (event: any) {
-      const result = await emitMessageEnd.call(this, event), session = this.sessionManager.getSessionId();
-      // Pi is about to change its message into the one an extension returned.
-      script.handled(result ? { ...event, message: { ...event.message } } : event, session, kindOf(session), { sent: event.message, kept: result ?? event.message });
-      return result;
-    };
-    ExtensionRunner.prototype.emit = async function (event: any) {
-      const result = await emit.call(this, event), session = this.sessionManager.getSessionId();
-      script.handled(event, session, kindOf(session));
-      if (event.type !== "agent_settled" || !isMain(session)) return result;
-      const extensions = own(this);
-      for (const e of extensions) for (const name of e.handlers.keys()) registered.add(name);
-      inventory.events = [...registered].filter(name => !counters.raised.has(name));
-      inventory.commands = extensions.flatMap((e: any) => [...e.commands.keys()]);
-      inventory.tools = extensions.flatMap((e: any) => [...e.tools.keys()]);
-      script.settled?.(event.aborted);
-      return result;
-    };
-  }
-
-  /** Tells the script which prompt causes what. */
-  function followPrompts(prototype: any) {
-    for (const method of ["prompt", "steer", "followUp"]) {
-      const original = prototype[method];
-      if (!original) throw unsupported(`${method} is missing`);
-      prototype[method] = function (text: string, ...args: any[]) {
-        if (!isMain(this.sessionId)) return original.call(this, text, ...args);
-        followQueue(Object.getPrototypeOf(this.agent));
-        return script.asked!(text, args[0]?.source !== "extension", () => original.call(this, text, ...args));
-      };
-    }
-    after(prototype, "sendCustomMessage", self => followQueue(Object.getPrototypeOf(self.agent)));
-  }
-  const firsts = new WeakMap<object, Record<string, any>>(); // By the extension, what the first handler of the current event got
-  function firstOf(runner: any) {
-    const got: Record<string, any> = {};
-    for (const extension of runner.extensions) firsts.set(extension, got);
-    return got;
-  }
-  const watched = new WeakSet<object>();
-  function watchFirst(extension: any) {
-    if (watched.has(extension)) return;
-    watched.add(extension);
-    const get = extension.handlers.get.bind(extension.handlers);
-    extension.handlers.get = (type: string) => {
-      const list = get(type);
-      if (!list || watched.has(list) || !["context", "context_with_system", "turn_end", "agent_before_settle"].includes(type)) return list;
-      watched.add(list);
-      const { slice } = list; // Pi dispatches this copy. The counters may have changed it.
-      return Object.defineProperty(list, "slice", { configurable: true, value: () => slice.call(list).map((handler: any) => (event: any, ...rest: any[]) => {
-        const got = firsts.get(extension);
-        if (got && script.watching?.(type)) got[type] ??= { ...event, ...event.messages && { messages: structuredClone(event.messages) } }; // The handler can change them.
-        return handler(event, ...rest);
-      }) });
-    };
-  }
-  const followed = new Set<object>();
-  function followQueue(agent: any) {
-    if (followed.has(agent)) return;
-    followed.add(agent);
-    for (const method of ["steer", "followUp"]) after(agent, method, (_, __, [message]) => script.queued!(message));
-  }
-
-  /** Events with their own ways through Pi, and what goes wrong without Pi telling extensions. */
-  function observeMore() {
-    const { ExtensionRunner, ModelRegistry } = Pi as any, runner = ExtensionRunner.prototype;
-    const seen: Record<string, (args: any[], runner: any) => object[]> = {
-      emitToolCall: ([event]) => [event],
-      emitToolResult: ([event]) => [event],
-      emitUserBash: ([event]) => [event],
-      emitCacheWarmingDecision: ([event]) => [event],
-      emitBeforeProviderRequest: ([payload]) => [{ type: "before_provider_request", payload }],
-      emitBeforeProviderHeaders: ([headers]) => [{ type: "before_provider_headers", headers }],
-      emitBeforeAgentStart: ([trigger, systemPromptOptions], self) => [{ ...trigger, type: "before_agent_start", systemPromptOptions, get systemPrompt() { return self.createContext().getSystemPrompt(); } }],
-      emitInput: ([text, images, source, streamingBehavior]) => [{ type: "input", text, images, source, streamingBehavior }],
-      emitResourcesDiscover: ([cwd, reason]) => [{ type: "resources_discover", cwd, reason }],
-    };
-    for (const [method, events] of Object.entries(seen)) after(runner, method, (self, work, args) => {
-      const session = self.sessionManager.getSessionId(), told = events(args, self); // Now, because Pi goes on to change what it gave.
-      const tell = () => { for (const event of told) script.handled(event, session, kindOf(session)); };
-      work.then(tell, tell);
-    });
-    // Pi makes these events up for each handler, so ask the first one. Without a handler, only the context has a value.
-    const boundary = runner.emitBoundary, context = runner.emitContext;
-    if (!boundary || !context) throw unsupported("ExtensionRunner has changed");
-    runner.emitBoundary = async function (event: any, ...rest: any[]) {
-      const got = firstOf(this), result = await boundary.call(this, event, ...rest), session = this.sessionManager.getSessionId();
-      script.handled(got[event.type] ?? event, session, kindOf(session));
-      return result;
-    };
-    runner.emitContext = async function (messages: any[]) {
-      const visible = messages.filter(m => m.role !== "system"), got = firstOf(this), result = await context.call(this, messages);
-      const session = this.sessionManager.getSessionId();
-      for (const event of [got.context ?? { type: "context", messages: visible }, got.context_with_system ?? { type: "context_with_system", messages: [...result] }])
-        script.handled(event, session, kindOf(session));
-      return result;
-    };
-    const { getShortcuts } = runner;
+    // Pi doesn't report what a shortcut throws.
     runner.getShortcuts = function (...args: any[]) {
       return new Map([...getShortcuts.apply(this, args)].map(([key, shortcut]: any) => [key, { ...shortcut, async handler(...given: any[]) {
         try { return await shortcut.handler(...given); } catch (error: any) {
@@ -239,11 +147,23 @@ async function start() {
         }
       } }]));
     };
-    for (const method of ["stream", "streamSimple", "complete"]) {
-      const original = ModelRegistry.prototype[method];
-      if (!original) throw unsupported(`ModelRegistry.${method} is missing`);
-      ModelRegistry.prototype[method] = function (model: any, context: any, options: any) { return original.call(this, model, context, { ...options, [DIRECT]: true }); };
-    }
+    runner.emitMessageEnd = async function (event: any) {
+      const result = await emitMessageEnd.call(this, event), session = this.sessionManager.getSessionId();
+      script.handled(event, session, kindOf(session));
+      return result;
+    };
+    runner.emit = async function (event: any) {
+      const result = await emit.call(this, event), session = this.sessionManager.getSessionId();
+      script.handled(event, session, kindOf(session));
+      if (event.type !== "agent_settled" || !isMain(session)) return result;
+      const extensions = own(this);
+      for (const e of extensions) for (const name of e.handlers.keys()) registered.add(name);
+      inventory.events = [...registered].filter(name => !counters.raised.has(name));
+      inventory.commands = extensions.flatMap((e: any) => [...e.commands.keys()]);
+      inventory.tools = extensions.flatMap((e: any) => [...e.tools.keys()]);
+      script.settled(event.aborted);
+      return result;
+    };
   }
 
   const commands: Script["commands"] = {

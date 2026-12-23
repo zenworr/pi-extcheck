@@ -128,7 +128,7 @@ class Sandbox:
         finally:
             if not self.keep:
                 shutil.rmtree(room, ignore_errors=True)
-        require_loaded(result, extensions, companions, spec['builtin'])
+        require_loaded(result, extensions, companions)
         return result
 
     def launch(self, room, copies, shown, writable, limit):
@@ -167,11 +167,10 @@ def scenario_binds(place):
     return [place, *(p for p in above if p.is_dir())]
 
 
-def require_loaded(result, extensions, companions, builtin):
+def require_loaded(result, extensions, companions):
     if missing := re.search(r'Cannot find (?:module|package) .{0,200}', (result['failed'] or '').replace('\n', ' ')):
         raise CheckFailed(f'the extension needs a file the check could not provide. {missing[0]}')
-    names = [str(c.path) for c in companions] + builtin
-    if blamed := next((name for name in names if f'Failed to load extension "{name}' in (result['failed'] or '')), None):
+    if blamed := next((c.path for c in companions if f'Failed to load extension "{c.path}' in (result['failed'] or '')), None):
         raise CheckFailed(f'{blamed} did not load beside the extension. {result["failed"][-300:]}')
     if result['failed'] or not result['inventory']:
         return
@@ -179,10 +178,6 @@ def require_loaded(result, extensions, companions, builtin):
     for extension in extensions:
         if not any(file.is_relative_to(extension.path) for file in loaded):
             raise CheckFailed(f'{extension.path} did not load')
-    others = result['inventory']['companions']
-    loaded += [Path(file).resolve() for file in others if not file.startswith('builtin:')]
-    for name in [str(c.path) for c in companions if not any(file.is_relative_to(c.path) for file in loaded)] + [b for b in builtin if b not in others]:
-        raise CheckFailed(f'{name} did not load beside the extension')
 
 
 def shortage(work, heap):

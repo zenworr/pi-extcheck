@@ -7,7 +7,7 @@ from .bench import bench
 from .check import check
 from .findings import Report, Stop
 from .sandbox import Sandbox
-from .sessions import SIZES, remove
+from .sessions import SIZES
 from .show import show
 from .watch import watch
 from .target import CheckFailed, find_extension, locate
@@ -54,7 +54,7 @@ def arguments(argv):
 
 def play_scenarios(args, sandbox, target, against, report, found):
     played, skipped = {}, []
-    beside = {given: find_extension(given, sandbox.pi) for given in args.beside} if args.scenario or found else {}
+    beside = [find_extension(given, sandbox.pi) for given in args.beside]
     for name in args.scenario or found:
         try:
             scenario = scenarios.read(sandbox, name, found[name], target, beside)
@@ -98,7 +98,7 @@ def examine(args, pi, target, found):
         if args.keep:
             print(f'Kept {work}', file=sys.stderr)
         else:
-            remove(work)
+            shutil.rmtree(work, ignore_errors=True)
     return against, report, details, raw
 
 

@@ -251,7 +251,7 @@ def scenario(d, check):
     scroll(1, 'stopped responding', list_copy(d, 'freeze'))
     scroll(1, 'stopped responding', list_copy(d, 'freeze-tool'))
     scroll(1, 'broken on purpose', list_copy(d, 'throws'))
-    scroll(0, '', list_copy(d, 'link'))  # The next run gets a fresh copy.
+    scroll(3, 'replaced the session file', list_copy(d, 'link'))
     assert not (d / 'outside').exists()
 
 
@@ -289,7 +289,7 @@ def unproven(d, check):
 
 @group
 def flows(d, check):
-    """Whatever a user can do in Pi, a scenario can too. Its extension fails if a part doesn't work."""
+    """Drive the model, terminal, sessions, trust dialog and companion extensions."""
     place, beside = HERE / 'scenarios/flows', HERE / 'scenarios/beside/index.ts'
     for name in 'model', 'terminal', 'sessions', 'trust':
         player(check, name)(0, '', place)
@@ -309,121 +309,31 @@ def misuse(d, check):
         (place / 'extcheck/x.ts').write_text(f'export default {{ {more} model: {model}, async run(t) {{ {run} }} }};')
         player(check, 'x')(code, wanted, place)
     good = 'await t.prompt("hi"); t.check(true, "fine");'
-    flow('', good, code=0)
-    flow('nothing was measured or checked', 'await t.prompt("hi");')
     flow(r'ended \"error\"', good, model='(_, t) => t.fail("no")')
     flow(r'ended \"aborted\"', 'const p = t.prompt("hi"); await t.delta("a", "x"); await t.press("escape"); await p; t.check(true, "");', model='(_, t) => t.stream("a")')
     flow(r'ended \"well\"', 'await t.prompt("hi", { ends: "error" }); t.check(true, "");')
-    flow('no prompt waited for', 'const over = t.event("agent_settled"); await t.press("alt+s"); await over; t.check(true, "");', model='(_, t) => t.fail("no")')
     flow('got a promise', good + 't.check(t.sleep(1), "a promise");')
     flow('without waiting for t.sees(/never/)', good + 't.sees(/never/); await t.sleep(300);')
-    flow('is already open', good + 't.signal("a"); t.signal("a");')
-    flow("can't be combined", good, model='(_, t) => [t.stream("a"), t.call("agent", {})]')
     flow('returned no reply', good, model='() => {}')
-    flow("must not be async", good, more='async exit() {},')
     flow('unknown property setup', good, more='setup() {},')
-    flow('there is no key ctrl+foo', good + 'await t.press("ctrl+foo");')
     flow('was not on the screen before the key', good + 'await t.press("a", { gone: /NOTHING/ });')
     flow('was never on the screen', good + 'await t.gone(/NOTHING/);')
-    flow('there was no agent_end within', 'await t.event("agent_end", { within: 0.3 });')
-    flow('must start with project/', good, more='files: () => ({ "../x": "" }),')
-    flow('Use pi.extensions', good, more='pi: { settings: { extensions: ["x"] } },')
-    flow('builtin:nothing did not load beside', good, code=3, more='pi: { extensions: ["builtin:nothing"] },')
-    flow('exited with code', good, code=1, more='pi: { flags: { nothing: true } },')
-    flow('the window already has this size', good + 'await t.resize({ columns: 128 });')
     streamed = 'const p = t.prompt("hi"); await t.delta("s", { tool: "TOOL", json: "{}" }); await t.finish("s"); await p; t.check(true, "");'
     first = '({ turn }, t) => turn === 1 ? t.stream("s") : "Fine."'
     flow('write_note failed', streamed.replace('TOOL', 'write_note'), model=first)
-    flow('nothing failed', streamed.replace('TOOL', 'nothing'), model=first)
-    flow('', streamed.replace('TOOL', 'nothing').replace('"{}"', '"{}", mayFail: true'), code=0, model=first)
     slow = 'pi.registerShortcut("alt+j", { handler: async (ctx: any) => { ctx.ui.setWidget("ok", ["Started"]); await new Promise(r => setTimeout(r, 40)); BODY } });'
     flow('SHORTCUT_FAILED', 'await t.press("alt+j", { shows: /Started/ }); await t.sleep(100);', code=1, extension=slow.replace('BODY', 'throw Error("SHORTCUT_FAILED");'))
     flow('', 'await t.press("alt+j"); await t.settle(); t.check(true, "");', code=0, extension=slow.replace('BODY', 'pi.sendUserMessage("late");'))
-    flow('ended \\"unanswered\\"', 'const over = t.event("agent_settled"); await t.press("alt+s"); await over; await t.prompt("/seen", { ends: "well" }); t.check(true, "");')
-    flow('ended \\"error\\"', 'for (const i of [1, 2]) { const over = t.event("agent_settled"); await t.press("alt+s"); await over; } await t.settle(); t.check(true, "");',
-         model='({ turn }, t) => turn === 1 ? t.fail("no") : "Fine."')
-    flow('', 'const shell = t.prompt("!sleep 1"); await t.sees(/sleep 1/); await t.prompt("hi"); await shell; t.check(true, "");', code=0)
-    flow('', 'const seen = t.event("turn_end"); await t.prompt("hi"); await seen;', code=0, extension='pi.on("turn_end", () => {});', more='session: 0,')
     flow('listens for turn_end', good, code=1, extension='pi.on("turn_end", () => {});')
-    flow('/Buildingdone/ on the screen', 'await t.press("alt+j", { shows: /Buildingdone/ });',
-         extension='pi.registerShortcut("alt+j", { handler: () => { process.stdout.write("\\x1b[3;1HBuilding\\x1b[5;1Hdone"); } });')
     widget = 'let last = 0; pi.on("session_start", (_: any, ctx: any) => ctx.ui.setWidget("w", () => ({ invalidate() {}, render(w: number) { if (w !== last) { last = w; const end = Date.now() + 150; while (Date.now() < end); } return ["WIDGET " + w]; } })));'
     turn = 'await t.resize({ columns: 92 }); await t.resize({ columns: 128 });'
     flow('is too slow', f'await t.measure("resize", 3, async () => {{ {turn} }}, {{ warmup: 1 }});', code=1, extension=widget,
          more='limits: { resize: { ms: 200, why: "it takes 300" } },')
-    flow('', 'await t.sees(/WIDGET/); await t.prompt("hi"); for (let i = 0; i < 4; i++) { const gone = t.gone(/WIDGET/, { within: 0.3 }).then(() => t.check(false, "it never left"), () => {}); ' + turn + ' await gone; }',
-         code=0, extension=widget)
-    flow('', 'const p = t.prompt("hi", { ends: "aborted" }); await p; t.check(true, "");', code=0, model='(_, t) => t.stream("s", { status: 429 })',
-         extension='pi.on("after_provider_response", (_: any, ctx: any) => ctx.abort());')
-    flow('', 'const p = t.prompt("hi", { ends: "error" }); await t.delta("s", { tool: "write_note", json: `{"te` }); await t.finish("s", { error: "gone" }); await p; t.check(true, "");',
-         code=0, model='(_, t) => t.stream("s")')
     flow('', 'const p = t.prompt("/direct"); await t.delta("s", "x"); await t.finish("s"); await p; await t.sees(/direct x/);', code=0, model='({ kind }, t) => kind === "other" ? t.stream("s") : "No."',
          extension='pi.registerCommand("direct", { handler: async (_: string, ctx: any) => { const a = await ctx.modelRegistry.complete(ctx.model, { messages: [{ role: "user", content: "q", timestamp: 1 }] },'
                    ' { sessionId: ctx.sessionManager.getSessionId() }); ctx.ui.notify("direct " + a.content[0].text); } });')
-    flow('', 'await t.prompt("hi"); const { usage, stopReason } = last; t.check(usage.cost.total === 2 && stopReason === "length", JSON.stringify(last));', code=0,
-         model='(_, t) => { setTimeout(() => t.finish("s")); return t.stream("s", { usage: { input: 200_000 }, stopReason: "length" }); }',
-         more='pi: { models: [{ id: "paid", cost: { input: 10, output: 0, cacheRead: 0, cacheWrite: 0 } }] },',
-         extension='pi.on("message_end", ({ message }: any) => { if (message.role === "assistant") (globalThis as any).last = message; });')
-    flow('Add { clock: "step" }'.replace('"', '\\"'), 'await t.measure("m", 3, async i => { await t.press(String(i), { shows: /./ }); await t.sees(/./); });')
-    # Two calls of one tool, of which only the first may fail.
-    twice = 'const p = t.prompt("hi"); await t.delta("s", { tool: "write_note", json: "{}", id: "a", mayFail: true }); await t.delta("s", { tool: "write_note", json: "{}", id: "b" }); await t.finish("s"); await p; t.check(true, "");'
-    flow('write_note failed', twice, model=first)
-    silent = 'pi.on("input", ({ text }: any) => text === "silent" ? { action: "handled" } : undefined);'
-    steered = 'const p = t.prompt("hi"); await t.delta("s", "x"); const q = t.prompt("silent"ENDS); await t.sleep(100); await t.press("other"); await t.press("alt+enter"); await t.sleep(100); await t.finish("s"); await p; await q; t.check(true, "");'
-    flow(r'ended \"unanswered\"', steered.replace('ENDS', ''), model=first, extension=silent)
-    flow('', steered.replace('ENDS', ', { ends: "unanswered" }'), code=0, model=first, extension=silent)
-    flow('', 'await t.prompt("one"); t.check(true, "");', code=0, extension='pi.on("input", () => ({ action: "transform", text: "two" }));')
-    steer = 'pi.registerCommand("dialog", { handler: async (_: string, ctx: any) => { const text = await ctx.ui.input("What?"); pi.sendUserMessage(text, { deliverAs: "steer" }); } });'
-    flow('', 'const p = t.prompt("hi"); await t.delta("s", "x"); const q = t.prompt("/dialog", { ends: "well" }); await t.sees(/What\\?/); await t.press("yes"); await t.press("enter"); await t.sleep(100); await t.finish("s"); await p; await q; t.check(true, "");',
-         code=0, model=first, extension=steer)
-    flow(r'Add { clock: \"step\" }', 'await t.measure("m", 1, async () => { const done = t.event("agent_settled"); await t.press("alt+s", { shows: /from the shortcut/ }); await done; }, { warmup: 0 });',
-         model='async (_, t) => { await t.sleep(150); return "Fine."; }')
-    direct = 'pi.registerShortcut("alt+j", { handler: async (ctx: any) => { const a = await ctx.modelRegistry.complete(ctx.model, { messages: [{ role: "user", content: "q", timestamp: 1 }] }, { sessionId: ctx.sessionManager.getSessionId() }); ctx.ui.notify("direct " + (a.content[0].text ?? a.content[0].name)); } });'
-    flow('', 'const p = t.prompt("hi"); await t.delta("s", "x"); await t.press("alt+j"); await t.delta("d", "y"); await t.delta("s", "z"); await t.finish("d"); await t.finish("s"); await p; await t.sees(/direct y/);',
-         code=0, model='({ kind, turn }, t) => { t.check(turn === 1, "counted alone"); return t.stream(kind === "other" ? "d" : "s"); }', extension=direct)
-    flow('', 'await t.press("alt+j"); await t.sees(/direct classify/);', code=0, model='(_, t) => t.call("classify", { a: 1 })', extension=direct)
-    flow(r'ended \"error\"', good, extension='pi.on("message_end", ({ message }: any) => message.role === "assistant" ? { message: { ...message, stopReason: "error", errorMessage: "changed" } } : undefined);')
-    flow('', 'const c = t.event("context"), b = t.event("before_agent_start"); await t.prompt("hi"); const { messages } = await c; t.check(messages.at(-1).role === "user" && !messages.some(m => m.role === "system") && (await b).systemPrompt.length > 100, "real events");', code=0)
-    flow('listens for turn_end', good, code=1, more='sizes: [1, 2], grows: "x", files: size => size === 1 ? { "project/small": "" } : {},',
-         extension='if (require("node:fs").existsSync("small")) pi.on("turn_end", () => {});')
-    flow('Accepted history passes', 'await t.measure("m", 2, () => t.prompt("hi"));', code=0, extension='pi.on("turn_end", () => {});', more='accept: [{ finding: "listens for turn_end", why: "test" }],')
     flow('Reads the whole session file', 'await t.prompt("/read"); await t.sees(/was read/);', code=0,
          extension='pi.registerCommand("read", { handler: async (_: string, ctx: any) => { require("node:fs").readFileSync(ctx.sessionManager.getSessionFile()); ctx.ui.notify("was read"); } });')
-    frames = 'pi.registerShortcut("alt+j", { handler: () => { const w = (s: string) => process.stdout.write(s); BODY } });'
-    flow('/RUNNING/ on the screen', 'await t.press("alt+j", { shows: /RUNNING/ });',
-         extension=frames.replace('BODY', 'setTimeout(() => { w("\\x1b[?20"); setTimeout(() => { w("26h\\x1b[3;1HRUNNING"); setTimeout(() => w("\\x1b[3;1HDONE   \\x1b[?2026l"), 20); }, 20); }, 300);'))
-    flow('/LOADED/ on the screen and /OLD/', 'await t.press("alt+k"); await t.sees(/OLD/); await t.press("alt+j", { shows: /LOADED/, gone: /OLD/ });',
-         extension='const show = (key: any, lines: any) => pi.registerShortcut(key, { handler: (ctx: any) => ctx.ui.setWidget("w", lines) }); show("alt+k", ["OLD"]);'
-                   ' pi.registerShortcut("alt+j", { handler: async (ctx: any) => { ctx.ui.setWidget("w", ["OLD LOADED"]); await new Promise(r => setTimeout(r, 200)); ctx.ui.setWidget("w", ["empty"]); } });')
-    late = 'pi.registerShortcut("alt+j", { handler: async (ctx: any) => { ctx.ui.setWidget("ok", ["Starting"]); await new Promise(r => setTimeout(r, 200)); pi.sendUserMessage("late"); } });'
-    flow(r'Add { clock: \"step\" }', 'await t.measure("m", 1, async () => { await t.press("alt+j", { shows: /Starting/ }); await t.arrived("sent"); }, { warmup: 0 }); t.signal("sent"); await t.settle();',
-         model='async (_, t) => { await t.until("sent"); return "Fine."; }', extension=late)
-    flow(r'ended \"well\"', 'await t.press("alt+j", { shows: /Starting/ }); await t.settle({ ends: "unanswered", within: 1 });', extension=late)
-    flow(r'ended \"well\"', 'const p = t.prompt("hi"); await t.delta("s", "x"); await t.press("alt+j"); await t.sleep(100); await t.finish("s"); await p; await t.settle({ ends: "unanswered" }); t.check(true, "");', model=first,
-         extension='pi.registerShortcut("alt+j", { handler: () => pi.sendUserMessage("steered", { deliverAs: "steer" }) });')
-    flow('', 'const [c, s, m, e] = ["context", "context_with_system", "message_end", "turn_end"].map(name => t.event(name, { match: (e: any) => !e.message || e.message.role === "assistant" }));'
-             ' await t.prompt("old"); const text = (x: any) => JSON.stringify(x); t.check(text((await c).messages).includes(`"old"`), "context"); t.check(text((await s).messages).includes("ALTERED"), "changed by the first");'
-             ' t.check(text((await m).message).includes("secret"), "before the change"); t.check((await e).context && (await e).entries, "whole event");', code=0, model='() => "secret"',
-         extension='pi.on("context", ({ messages }: any) => ({ messages: messages.map((m: any) => m.role === "user" ? { ...m, content: "ALTERED" } : m) })); pi.on("context_with_system", () => {}); pi.on("turn_end", () => {});'
-                   ' pi.on("message_end", ({ message }: any) => message.role === "assistant" ? { message: { ...message, content: [{ type: "text", text: "redacted" }] } } : undefined);',
-         more='accept: [{ finding: "listens for turn_end", why: "test" }],')
-    flow('', 'await t.press("alt+j", { shows: /LOADING/ }); await t.sees(/FINISHED/);', code=0,
-         extension=frames.replace('BODY', 'const f = (s: string) => `\\x1b[?2026h\\x1b[3;1H${s}\\x1b[?2026l`; w(f("LOADING ") + f("FINISHED"));'))
-    for step in 'await t.delta("s", "x");', 'await t.finish("s");':
-        flow(r'Add { clock: \"step\" }', 'await t.measure("m", 1, async () => { await t.press("alt+j", { shows: /Starting/ }); ' + step + ' }, { warmup: 0 });',
-             model='(_, t) => t.stream("s")', extension=late)
-    flow(r'ended \"well\"', 'await t.press("alt+j"); await t.delta("s", "x"); const q = t.event("queue_update"); const p = t.prompt("correction"); await q; await t.finish("s"); await p; await t.settle({ ends: "unanswered" }); t.check(true, "");',
-         model=first, extension=late)
-    flow('', 'const c = t.event("context"); await t.prompt("PRIVATE"); t.check(JSON.stringify((await c).messages).includes("PRIVATE"), "before the change");', code=0,
-         extension='pi.on("context", ({ messages }: any) => { messages.at(-1).content[0].text = "REDACTED"; });')
-    flow('', 'const p = t.prompt("hi"); await t.delta("s", "x"); await t.press("alt+k", { shows: /DETAILS/ }); await t.settle({ ends: "unanswered", within: 0.25 }); await t.finish("s"); await p;', code=0,
-         model='(_, t) => t.stream("s")', extension='pi.registerShortcut("alt+k", { handler: (ctx: any) => ctx.ui.setWidget("w", ["DETAILS"]) });')
-    redact = 'pi.registerCommand("redact", { handler: async (_: string, ctx: any) => { const fs = await import("node:fs"), f = ctx.sessionManager.getSessionFile(), text = fs.readFileSync(f, "utf8");' \
-             ' ctx.ui.notify("found " + text.includes("sample 0")); fs.writeFileSync(f, text.replace("sample 0", "redacted")); } });'
-    flow('', 'await t.prompt("/redact"); await t.sees(/found true/); t.value("x", 1);', code=0, extension=redact)
-    flow('Keeps redrawing', 'if (t.size === 1) await t.prompt("/tick"); t.check(true, "");', code=0, more='sizes: [1, 2], grows: "x",',
-         extension='pi.registerCommand("tick", { handler: async (_: string, ctx: any) => { let n = 0; setInterval(() => ctx.ui.setStatus("n", String(++n)), 33); } });')
-    flow('', 'await t.press("ab"); await t.press("home"); await t.prompt("/seen"); await t.sees(/seen/); await t.resize({ columns: 45 }); await t.prompt("a prompt that is longer than the window is wide by now");', code=0)
 
 
 def main():

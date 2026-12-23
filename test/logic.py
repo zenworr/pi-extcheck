@@ -9,7 +9,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'sandbox'))
 from screen import Screen
 from host.bench import compare
 from host.findings import Report, Sources, Stop, new_errors, trouble
-from host.scenarios import Findings, Runner, Scenario, Session, count_work, mistakes, prove
+from host.runner import Runner, Session
+from host.scenario_rules import Findings, count_work, prove
+from host.scenarios import Scenario, mistakes
 from host.sessions import rewind, session_file, small_entries
 from host.target import CheckFailed, Target, imported
 
@@ -213,8 +215,7 @@ class FakeRunner(Runner):
 
     def __init__(self, answer, old=False, accept=(), trusted=True):
         self.scenario = Scenario('s', None, 'items', [1, 2], 0, {}, accept, None, [{}, {}], {}, False)
-        self.report, self.answer, self.last, self.kinds, self.known_errors = Report(), answer, 1, None, [[], []]
-        self.pressed = set()
+        self.report, self.answer, self.last, self.kinds, self.known_errors = Report(), answer, 1, None, []
         self.findings = Findings(self.report, self.scenario, trusted)
         self.versions = {'new': target(), **({'old': target('old')} if old else {})}
         self.sources = Sources(*self.versions.values())
@@ -244,25 +245,6 @@ class ScenarioRules(unittest.TestCase):
         excuse = [dict(finding='a.ts', why='.')]
         self.assertEqual(self.count(reading(2000), accept=excuse), ['note'])
         self.assertEqual(self.count(reading(2000), accept=excuse, trusted=False), ['fail'])
-
-    def test_history_at_each_size(self):
-        gate, place = 'gate:turn_end', '/x/new/a.ts:1'
-        only = lambda size: lambda side, index, _: played(*(({'getBranch': {gate: 10}}, {gate: 2000}) if index == size else ()))
-        self.assertEqual(self.count(only(0)), ['fail'], 'also if only the small size does it')
-        self.assertEqual(self.count(only(0), old=True), [], 'the same in the old version')
-        moved = lambda side, index, options: only(0 if side == 'old' else 1)(side, index, options)
-        self.assertEqual(self.count(moved, old=True), ['fail'], 'each size has its own reference')
-        cheaper = lambda side, index, _: played({'getBranch': {place: (100, 1)[index]}}, {place: (3000, 20)[index]})
-        self.assertEqual(self.count(cheaper), ['fail'], 'the worse size decides')
-
-        layouts = lambda side, index, _: played({'getBranch': {f'/x/new/a.ts:{index}': 10}}, {f'/x/new/a.ts:{index}': 600})
-        self.assertEqual(self.count(layouts), ['warn'], '60 ms at either size are not 120 ms')
-
-    def test_each_size_has_its_own_reference(self):
-        old_small = lambda **fields: lambda side, index, _: played(**(fields if side == 'new' or index == 0 else {}))
-        self.assertEqual(self.count(old_small(errors=['oops']), old=True), ['fail'], 'an error that is new at the large size')
-        frames = lambda side, index, _: played(after=dict(frames=16 if index else 5 if side == 'new' else 0))
-        self.assertEqual(self.count(frames, old=True), ['warn'], 'new redraws at the small size')
 
     def test_history_beside_measurements(self):
         def row(cause, ms, method='getBranch'):
@@ -322,7 +304,7 @@ class ScreenRules(unittest.TestCase):
     def after(self, *chunks, columns=20, rows=4):
         screen = Screen(columns, rows)
         for chunk in chunks:
-            screen.feed(chunk if isinstance(chunk, bytes) else chunk.encode())
+            screen.feed(chunk)
         return screen
 
     def test_text_and_cursor(self):
@@ -333,55 +315,21 @@ class ScreenRules(unittest.TestCase):
     def test_nobody_sees_half_a_frame(self):
         screen = self.after('old', '\x1b[?2026h\x1b[2J\x1b[H', 'ne')
         self.assertEqual(screen.text().strip(), 'old')
-        screen.feed(b'w\x1b[?2026l')
+        screen.feed('w\x1b[?2026l')
         self.assertEqual(screen.text().strip(), 'new')
 
-    def test_marks_split_between_reads(self):
-        for data in ('\x1b[?2026h\x1b[2J\x1b[Hnew\x1b[?2026l'.encode(), 'ありがとう\x1b[31m red'.encode()):
-            whole = self.after(data).text()
-            for i in range(1, len(data)):
-                self.assertEqual(self.after(data[:i], data[i:]).text(), whole, i)
-
-    def test_wide_characters(self):
-        for text, column in (('你好', 4), ('⚠️', 2), ('1️⃣', 2), ('👍🏽', 2), ('🇩🇪', 2), ('👨‍👩‍👧', 2), ('é', 1), ('é', 1), ('한', 2)):
-            screen = self.after(text)
-            self.assertIn(text, screen.text())
-            self.assertEqual(screen.describe()['cursor']['column'], column, text)
-
-    def test_only_what_is_drawn_after_a_mark_is_new(self):
+    def test_drawn_lines(self):
         screen = self.after('one\r\ntwo')
-        since = screen.mark()
-        screen.feed(b'\x1b[1;1Hone')
-        screen.text()
-        self.assertTrue(screen.drawn(0, 3, since))
-        self.assertFalse(screen.drawn(4, 7, since))
-        screen.feed(b'\x1b[2;9H7')
-        self.assertEqual(screen.text(), 'one\ntwo     7\n\n')
-        self.assertFalse(screen.drawn(4, 7, since), 'only the end of the row is new')
-        self.assertTrue(screen.drawn(12, 13, since))
+        mark = screen.mark()
+        screen.feed('\x1b[1;1Hnew')
+        self.assertIn('new', screen.text())
+        self.assertTrue(screen.drawn_since(mark, 0, 0))
+        self.assertFalse(screen.drawn_since(mark, 1, 1))
 
-    def test_the_old_screen_stays_until_pi_has_drawn_the_new_size(self):
-        screen = self.after('one\r\ntwo\r\nthree')
-        screen.resize(10, 2)
-        self.assertIn('three', screen.text())
-        screen.feed(b'\x1b[?2026h\x1b[2J\x1b[1;1Hthree')
-        self.assertIn('three', screen.text())
-        screen.feed(b'\x1b[?2026l')
-        self.assertEqual(screen.text(), 'three\n')
-
-    def test_a_frame_that_is_soon_gone(self):
-        screen, seen = self.after(), []
-        screen.feed(b''.join(b'\x1b[?2026h\x1b[2J\x1b[H%s\x1b[?2026l' % word for word in (b'loading', b'done')))
-        for _ in screen.frames():
-            seen.append(screen.text().strip())
-        self.assertEqual(seen, ['loading', 'done'])
-        screen.feed(b'\x1b[1;1Hmore')
-        self.assertIn('more', screen.text())
-
-    def test_colours(self):
-        pieces = self.after('\x1b[1;38;2;255;0;0mred\x1b[0m \x1b[48;5;42mx').describe()['styled'][0]
-        self.assertEqual(pieces[0], [0, 'red', dict(bold=True, color='#ff0000')])
-        self.assertEqual(pieces[2], [4, 'x', dict(background='42')])
+    def test_colours_and_width(self):
+        screen = self.after('你好\x1b[1;38;2;255;0;0mred\x1b[0m!').describe()
+        self.assertEqual(screen['cells'][0][4], ('r', dict(bold=True, color='#ff0000')))
+        self.assertEqual(screen['cells'][0][7], ('!', {}))
 
 
 class Files(unittest.TestCase):

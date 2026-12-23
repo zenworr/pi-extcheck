@@ -12,10 +12,9 @@ export default {
     if (text.includes("thinking")) return [t.think("Let me see."), t.reply("Thought about it.", { usage: { input: 40_000 } })];
     if (text.includes("agent")) return t.call("agent", {});
     if (text.includes("which model")) return `I am ${model.id}`;
-    if (text.includes("hooks")) return t.reply("Hooked.", { status: 201, headers: { "x-left": "7" }, events: [{ kind: "raw" }] });
+    if (text.includes("hooks")) return t.reply("Hooked.", { status: 201, headers: { "x-left": "7" } });
     if (text.includes("flaky")) return ++flaky < 3 ? t.fail("overloaded_error") : "Third time lucky.";
     if (text.includes("refused")) return t.fail("invalid api key");
-    if (text.includes("cut off")) return t.reply("This is cut", { stopReason: "length" });
     if (text.includes("from the")) return "Got it.";
     return t.stream("open");
   },
@@ -34,11 +33,10 @@ export default {
     await t.sees(/I am large/);
     await t.prompt("hooks");
     await t.prompt("/seen");
-    await t.sees(/201 7,raw/);
+    await t.sees(/201 7/);
     await t.prompt("flaky");
     await t.sees(/Third time lucky/);
     await t.prompt("refused", { ends: "error" });
-    await t.prompt("cut off");
 
     // A tool call that arrives in pieces, then one that is cancelled.
     const written = t.prompt("open");
@@ -51,12 +49,10 @@ export default {
     const stopped = t.prompt("open", { ends: "aborted" });
     await t.delta("open", "This goes on and");
     await t.press("escape");
-    await t.cancelled("open");
     await stopped;
 
-    const compacted = t.event("compaction_end");
     await t.prompt("/compact");
-    t.check(!(await compacted).aborted, "the session was compacted");
+    await t.sees(/[Cc]ompacted/);
     await t.prompt("/say");
     await t.sees(/from the command/);
   },

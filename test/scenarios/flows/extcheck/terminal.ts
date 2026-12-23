@@ -27,17 +27,17 @@ export default {
     await t.press("alt+s");
     await t.sees(/from the shortcut/);
     await t.settle();
-    await t.write("\x1b[200~pasted\x1b[201~");
+    await t.press("\x1b[200~pasted\x1b[201~");
     await t.sees(/pasted/);
     await t.press("ctrl+u", { gone: /pasted/ });
     await t.prompt("!echo shell-$((40 + 2))");
     await t.sees(/shell-42/);
-    await t.measure("first look", 1, async () => { await t.press("ctrl+shift+x", { shows: /RED BOX/, fresh: false }); }, { warmup: 0, clock: "step" });
+    await t.measure("first look", 1, async () => { await t.press("ctrl+shift+x", { shows: /RED BOX/, fresh: false }); }, { warmup: 0 });
     // Watching the screen must not keep the driver from typing.
     await t.typing("typing", async () => {
       const box = t.gone(/RED BOX/);
       await t.sleep(1200);
-      await t.write("\x1bx");
+      await t.press("alt+x");
       await box;
     });
   },

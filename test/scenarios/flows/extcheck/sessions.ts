@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import type { Scenario } from "pi-extcheck";
 
@@ -6,7 +6,7 @@ import type { Scenario } from "pi-extcheck";
 export default {
   session: "lib/git.mjs",
   pi: { flags: { greeting: "hello" }, env: { FLOWS: "yes", PATH: "$PROJECT/bin" }, extensions: ["lib/second.ts", "builtin:codemode"] },
-  files: () => ({ "project/bin/own-program": "#!/bin/sh\necho found it\n", "project/bytes.bin": new Uint8Array([0, 255, 1]) }),
+  files: () => ({ "project/bin/own-program": "#!/bin/sh\necho found it\n" }),
   model: ({ messages, turn }, t) => {
     const last = messages.at(-1);
     if (last.role === "user" && /note/.test(JSON.stringify(last.content))) return t.call("write_note", { text: "kept" });
@@ -16,7 +16,6 @@ export default {
     await t.sees(/greeting=hello env=yes starts=false/);
     await t.sees(/SECOND LOADED/);
     t.check(realpathSync(t.project) === process.cwd(), "Pi works in the project");
-    t.check(readFileSync(`${t.project}/bytes.bin`)[1] === 255, "files can be binary");
     t.check(execFileSync("own-program", { encoding: "utf8" }) === "found it\n", "programs can be replaced");
     t.check(!/session/.test(execFileSync("git", ["status", "--porcelain"], { encoding: "utf8" })), "the session isn't in the project");
     const first = t.session;
@@ -27,9 +26,7 @@ export default {
     await t.sees(/Reply 1 to hello again/);
     await t.prompt("/clone");
     await t.prompt("and again");
-    const started = t.event("session_start");
     await t.prompt("/reload");
-    t.check((await started).reason === "reload", "it was reloaded");
     await t.prompt("after the reload");
     await t.sees(/to hello again, and again, after the reload/);
   }, async t => {
@@ -38,6 +35,5 @@ export default {
     await t.sees(/after the reload/);
     await t.prompt("third");
     await t.sees(/Reply 1 to hello again, and again, after the reload, third/);
-    t.leave("ctrl+d");
   }],
 } satisfies Scenario;

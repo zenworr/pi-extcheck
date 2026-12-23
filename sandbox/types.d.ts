@@ -1,19 +1,18 @@
-/** What a scenario can add to any reply. */
+/** What a scenario can add to a reply. */
 export interface Envelope {
   /** Tokens, such as { input: 90_000, output: 10 }. Pi uses them for its context and cost display, and for compaction. */
-  usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; totalTokens?: number };
-  stopReason?: "stop" | "length" | "toolUse";
+  usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
   /** What after_provider_response gets. */
   status?: number;
   headers?: Record<string, string>;
-  /** Raw events for provider_stream_event. */
-  events?: unknown[];
 }
 
 /** What one reply of the scripted model does. Make them with the functions below. */
 export type Reply = Envelope & (
   | { text: string } | { thinking: string } | { name: string; args: object; mayFail?: boolean } | { stream: string } | { error: string });
 export type Replies = Reply | string | (Reply | string)[];
+/** More of an open reply. The JSON of a tool call can come in pieces too. */
+export type Piece = { text: string } | { thinking: string } | { tool: string; json: string };
 
 export interface Request {
   /** main: the session on the screen. agent: a subagent. other: no session, such as a summary for a compaction, or a
@@ -54,12 +53,11 @@ export interface Scenario {
   grows?: string;
   /** The saved session Pi opens: a number of entries (default 2,000, or 0 for a new one), "big" (583 MB), "huge" (4.1 GB), or a script run as
    * `node SCRIPT FILE SIZE` in the project directory. It has to record that directory as the session's cwd, and can also
-   * prepare the project, for example with git. Every run starts with fresh copies, but if an extension changes entries
-   * inside a session file over 50 MB, the next run sees that. */
+   * prepare the project, for example with git. */
   session?: number | "big" | "huge" | string;
   /** Files to create before Pi starts. Names start with project/, where Pi works, or agent/, its configuration directory.
    * Those that start with #! can be run. */
-  files?(size: number): Record<string, string | Uint8Array> | Promise<Record<string, string | Uint8Array>>;
+  files?(size: number): Record<string, string>;
   pi?: {
     settings?: object;
     /** Pi's own command line flags and those of extensions, as { name: value } or { name: true }. */
@@ -71,7 +69,7 @@ export interface Scenario {
     extensions?: string[];
     /** Models to offer instead of "bench", such as { id: "small", contextWindow: 20_000, reasoning: true }. Pi starts with the first. */
     models?: ({ id: string } & Record<string, unknown>)[];
-    /** What Pi does about project files that need trust. Answer the question of "ask" in `starting`. Default: "deny". */
+    /** What Pi does about project files that need trust. Answer "ask" in starting. Default: "deny". */
     trust?: "ask" | "allow" | "deny";
     /** Load AGENTS.md and similar files. Default: false. */
     contextFiles?: boolean;
@@ -89,7 +87,7 @@ export interface Scenario {
   slow?: boolean;
   /** Plays the model for every request, also those of subagents. */
   model(request: Request, t: Tools): Replies | Promise<Replies>;
-  /** Runs while Pi starts, for dialogs that come before the first screen. It gets the keyboard and the screen, but no prompt. */
+  /** Respond to dialogs before the first screen using the keyboard and screen. */
   starting?(t: Tools): Promise<void>;
   /** What the user does. With several functions, Pi quits after each and starts again with the same files and session. */
   run: ((t: Tools) => Promise<void>) | ((t: Tools) => Promise<void>)[];
@@ -112,10 +110,10 @@ export interface Screen {
   find(pattern: RegExp): { row: number; column: number; text: string; style: Style } | undefined;
 }
 
-/** Seconds to wait. By default up to 30, and less if Pi has nothing to do. */
+/** Seconds to wait. Default: 10, or 60 in a huge session. */
 type Within = { within?: number };
 
-/** Wait for everything that returns a promise. Forgetting it makes the run invalid. */
+/** Await asynchronous operations. Pending operations at the end of run and rejected operations invalidate the result. */
 export interface Tools {
   size: number;
   /** The temporary home, which contains agent/. */
@@ -133,12 +131,9 @@ export interface Tools {
   /** An error of the provider. Pi retries some of them if settings.retry allows it. */
   fail(message: string, options?: Envelope): Reply;
   /** A reply that stays open. Continue it with delta and finish, which wait until its session has processed them. */
-  stream(name: string, options?: Envelope): Reply;
-  /** More text, thinking, or a piece of a tool call's JSON. Two calls of the same tool in a row need different ids. */
-  delta(name: string, piece: string | { thinking: string } | { tool: string; json: string; id?: string; mayFail?: boolean }): Promise<void>;
-  finish(name: string, options?: { calls?: Reply[]; stopReason?: "stop" | "length" | "toolUse"; error?: string; usage?: Envelope["usage"] }): Promise<void>;
-  /** Wait until this reply is cancelled, for example after pressing escape. */
-  cancelled(name: string): Promise<void>;
+  stream(name: string): Reply;
+  delta(name: string, piece: string | Piece): Promise<void>;
+  finish(name: string, options?: { calls?: Reply[]; error?: string; usage?: Envelope["usage"] }): Promise<void>;
   /** Wait at a barrier until signal opens it. */
   until(barrier: string): Promise<void>;
   /** Wait until that many requests are waiting at the barrier. */
@@ -146,42 +141,33 @@ export interface Tools {
   signal(barrier: string): void;
 
   // Pi
-  /** Submit a prompt or a command such as /compact, and wait until everything it caused is over. The reply has to end well.
-   * Say so if it should end another way. */
+  /** Submit a prompt or a command such as /compact, and wait until Pi is idle again. The reply has to end well.
+   * Say so if it should end another way. Overlapping prompts share outcomes. */
   prompt(text: string, options?: { ends?: Ending }): Promise<void>;
-  /** Wait for replies that no prompt asked for, for example after a shortcut. Returns at once if one has ended since the
-   * last t.settle. { ends: "unanswered", within: 2 } makes sure that none comes for two seconds. */
-  settle(options?: Within & { ends?: Ending }): Promise<void>;
-  /** Wait for the next event of this type after Pi's extensions have handled it. Names are those of pi.on. Call it
-   * before the action that causes the event. It has what Pi gives the first handler. Some, such as turn_end, only happen if an extension listens. */
-  event(type: string, options?: Within & { match?: (event: any, sessionId: string) => unknown; from?: Request["kind"] }): Promise<any>;
+  /** Wait for the end of a reply that no prompt asked for, for example after a shortcut. Default: up to 30 seconds. */
+  settle(options?: Within & { ends?: Exclude<Ending, "unanswered"> }): Promise<void>;
 
   // The terminal
-  /** Press a key, with the names of Pi's keybindings (down, escape, pageUp, ctrl+shift+x), or enter text. Waits until
-   * text drawn after it is on the screen, and other text is gone at the same time.
+  /** Press a key, with the names of Pi's keybindings (down, escape, pageUp, ctrl+shift+x), or send any other text as it
+   * is, such as a mouse event. Waits until lines drawn after it show the text, and until other text is gone.
    * `fresh` needs text that no earlier press has shown, so that a redraw for another reason doesn't count.
    * It's on inside `measure`. Turn it off only if the same text has to appear again, and then use --prove. */
   press(key: string, options?: Within & { shows?: RegExp; gone?: RegExp; fresh?: boolean }): Promise<void>;
-  /** Send bytes as they are, for example mouse input or a paste. */
-  write(data: string): Promise<void>;
   /** Wait until the screen shows this. */
   sees(pattern: RegExp, options?: Within): Promise<void>;
-  /** Wait until the screen no longer shows this. */
+  /** Wait until the screen no longer shows this. Wait for it with sees first. */
   gone(pattern: RegExp, options?: Within): Promise<void>;
-  /** Wait for raw output, such as a notification, the title, a bell or an image. Finds each output once, also if it came before. */
+  /** Wait for raw output, such as a notification, the title or a bell. Searches recent output after the last match. */
   output(pattern: RegExp, options?: Within): Promise<void>;
   /** What the screen shows once Pi has drawn what it knows by now, which takes up to 20 ms. */
   screen(): Promise<Screen>;
   /** The window starts with 128 columns and 38 rows. */
   resize(size: { columns?: number; rows?: number }): Promise<void>;
-  /** Quit with these keys once `run` is over, such as t.leave("/my-quit", "enter"). Default: ctrl+d. Without it, Pi quits by itself. */
-  leave(...keys: string[]): void;
 
   // Measuring
-  /** Repeat a step and time its key presses until they show something, or all of it if it has none. If it also waits for
-   * something after a key, `clock` has to say what counts.
+  /** Repeat a step and time its presses with `shows` or `gone`, or all of the step if it has none.
    * The first 3 repetitions don't count. Use { warmup: 0 } to measure the first use. */
-  measure(name: string, times: number, step: (i: number) => Promise<unknown>, options?: { warmup?: number; clock?: "keys" | "step" }): Promise<void>;
+  measure(name: string, times: number, step: (i: number) => Promise<unknown>, options?: { warmup?: number }): Promise<void>;
   /** Type into the prompt ten times a second while the work goes on. The prompt needs the keyboard.
    * With `scroll`, it also pages up through the conversation until this text is drawn. */
   typing(name: string, work: () => Promise<unknown>, options?: { scroll?: RegExp }): Promise<void>;

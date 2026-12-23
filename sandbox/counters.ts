@@ -266,7 +266,7 @@ export function createCounters({ session, inside }: { session(): string; inside(
       extension.handlers.get = (event: string) => {
         const list = get(event);
         if (list && !Object.hasOwn(list, "slice"))
-          Object.defineProperty(list, "slice", { configurable: true, value: () => Array.from(list as Function[], handler => timed(event, handler)) });
+          Object.defineProperty(list, "slice", { value: () => Array.from(list as Function[], handler => timed(event, handler)) });
         return list;
       };
     },

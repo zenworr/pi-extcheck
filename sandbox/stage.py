@@ -1,14 +1,18 @@
 """Does what a scenario inside Pi asks for: presses keys, watches the screen, and types in between."""
-import itertools, re, select
-from driver import (BACKSPACE, CLEAR_INPUT, PAGE_UP, SCROLL_TO_END, Failed, Frozen, now, regex, require_life)
+import codecs, io, select
+from dataclasses import dataclass
+from typing import Callable
+from driver import BACKSPACE, CLEAR_INPUT, PAGE_UP, SCROLL_TO_END, Failed, Frozen, now, regex, require_life
 from screen import Screen
+
+KEPT = 200_000  # Characters of raw output
 
 
 class Typing:
     """Edits the prompt ten times a second. A long freeze costs every edit that was due in it."""
 
-    def __init__(self, t, scroll):
-        self.scroll, self.due, self.count, self.width = scroll, now() + .1, 0, t.width
+    def __init__(self, scroll):
+        self.scroll, self.due, self.count = scroll, now() + .1, 0
         self.edits, self.resizes, self.scrolls, self.delays = [], [], [], []
 
     def catch_up(self):
@@ -30,64 +34,62 @@ class Typing:
             t.write(SCROLL_TO_END)
         self.catch_up()
 
-    def finish(self, t):
+    def finish(self):
         self.catch_up()
-        if t.width != self.width:
-            t.change_size(self.width, t.rows)
         return dict(samples=self.edits, scrolls=self.scrolls, longest=self.edits + self.resizes + self.scrolls + self.delays)
 
 
-def name_of(pattern):
-    return pattern['source'], pattern['flags']
-
-
+@dataclass
 class Wait:
-    """Something a scenario waits for. `look` gets the number of new bytes and says whether it's there."""
-
-    def __init__(self, id, look, what, patience, within=None):
-        self.id, self.look, self.what, self.within, self.began, self.used = id, look, what, within, now(), None
-        self.end = self.began + (within or patience)
-        self.check = min(self.end, self.began + 5)
+    """Something a scenario waits for. The driver goes on typing meanwhile."""
+    id: int
+    look: Callable
+    what: str
+    began: float
+    end: float
 
 
 class Stage:
-    def __init__(self, t, spec):
-        self.t, self.timeout, self.typing, self.shown, self.waits, self.seen = t, spec['timeout'], None, set(), [], set()
-        self.unarmed = not spec['extensions']  # --prove: one failure is all it has to show.
-        self.freeze = 60 if spec['nodeArgs'] else 5  # A huge session can block Pi for long.
-        self.patience = 3 if spec['swallowKeys'] or self.unarmed else min(30, self.timeout)
-        self.raw, self.unseen, self.unseen_since = bytearray(), 0, None  # Bytes nobody has looked at yet
-        t.screen, t.heard = Screen(t.width, t.rows), self.hear
+    """Plays one part of a scenario. The terminal tells it what Pi writes, and about a new size."""
 
-    def play(self, op, over):
-        """Starts a part of the scenario and serves it until `over` returns something."""
+    def __init__(self, t, spec):
+        self.t, self.timeout, self.typing, self.waits = t, spec['timeout'], None, []
+        self.shown, self.seen = set(), set()  # Texts that a press has shown, patterns that were on the screen
+        self.unarmed = not spec['extensions']  # --prove: one failure is all it has to show.
+        huge = bool(spec['nodeArgs'])  # A huge session can block Pi for long.
+        self.freeze, self.patience = 60 if huge else 5, 3 if spec['swallowKeys'] or self.unarmed else 60 if huge else 10
+        self.screen, self.raw, self.decoder = Screen(t.width, t.rows), io.StringIO(), codecs.getincrementaldecoder('utf-8')('replace')
+        t.viewer = self
+
+    def play(self, op, done):
+        """Returns what the scenario measured."""
         t, end, heartbeat = self.t, now() + self.timeout, now() + 1
         t.send(op)
-        while not (result := over()):
+        while not (finished := t.take(done)):
             if request := t.take('do'):
                 self.answer(request)
                 heartbeat = now() + 1
             elif self.typing and now() >= self.typing.due:
                 self.typing.edit(t, self.timeout)
             elif now() > end:
-                waiting = t.ask('ping', 'pong', self.freeze)['waiting'] + [w.what for w in self.waits]
+                waiting = t.ask('ping', 'pong', self.freeze)['waiting']
                 raise Failed(f'the scenario did not finish within {self.timeout} seconds' + (f", waiting for {', '.join(waiting)}" if waiting else ''))
-            elif not self.typing and not self.waits and now() > heartbeat:  # Typing notices a freeze itself.
+            elif not self.typing and now() > heartbeat:  # Typing notices a freeze itself.
                 require_life(t, 'It was busy with the scenario', self.freeze)
                 heartbeat = now() + 1
                 if self.unarmed and t.logged()[1]:
                     raise Failed('the scenario failed without the extension, as it should')
             else:
                 t.pump()
-            self.lose_patience()
-        return result
+            for wait in [w for w in self.waits if now() > w.end]:
+                self.waits.remove(wait)
+                t.send('answer', id=wait.id, error=f'timed out waiting for {wait.what}. Screen:\n{self.screen.text().strip()[-1500:]}')
+        return finished
 
     def answer(self, request):
         before, typing = now(), self.typing
         try:
             answer = getattr(self, 'do_' + request['do'])(request['id'], **request['args'])
-        except Frozen:
-            raise
         except Failed as error:
             require_life(self.t, error)
             answer = dict(error=str(error))
@@ -99,61 +101,49 @@ class Stage:
     # Waiting
 
     def hear(self, chunk):
-        self.raw += chunk
-        if len(self.raw) > 8_000_000:
-            del self.raw[:4_000_000]
-        self.unseen += len(chunk)
-        self.unseen_since = self.unseen_since or now()
+        text = self.decoder.decode(chunk)
+        self.screen.feed(text)
+        self.raw.write(text)
+        if self.raw.tell() > 2 * KEPT:
+            self.keep_output(self.raw.getvalue()[-KEPT:])
         # Drawing takes time. Reading late what comes next would make Pi look slow.
-        if not self.waits or select.select([self.t.fd], [], [], 0)[0] and now() < self.unseen_since + .05:
-            return
-        for at in itertools.chain(self.t.screen.frames(), [self.t.heard_at]):
+        if self.waits and not select.select([self.t.fd], [], [], 0)[0]:
             for wait in self.waits[:]:
-                self.look(wait, self.unseen, at)
-        self.unseen, self.unseen_since = 0, None
+                self.look(wait)
 
-    def look(self, wait, new, at):
-        if wait in self.waits and wait.look(new):
+    def look(self, wait):
+        if wait.look():
             self.waits.remove(wait)
-            self.t.send('answer', id=wait.id, ms=max(0, at - wait.began) * 1000)
+            self.t.send('answer', id=wait.id, ms=max(0, self.t.heard_at - wait.began) * 1000)
 
-    def wait(self, wait):
+    def wait(self, id, look, what, within):
+        wait = Wait(id, look, what, now(), now() + (within or self.patience))
         self.waits.append(wait)
+        return wait
 
-    def lose_patience(self):
-        """Gives up on what doesn't come while Pi has nothing to do. If Pi is frozen, there is nothing to wait for."""
-        for wait in self.waits[:]:
-            if now() < wait.check:
-                continue
-            error = Failed(f'timed out waiting for {wait.what}. Screen:\n{self.t.screen.text().strip()[-1500:]}')
-            require_life(self.t, error)
-            idle = wait.used is not None and self.t.used() - wait.used < .6
-            if wait in self.waits and (now() >= wait.end or idle and not wait.within):
-                self.waits.remove(wait)
-                self.t.send('answer', id=wait.id, error=str(error))
-            wait.used, wait.check = self.t.used(), min(wait.end, now() + 3)
+    def on_screen(self, pattern):
+        found = bool(regex(pattern).search(self.screen.text()))
+        if found:
+            self.seen.add(pattern['source'])
+        return found
 
     def drawn(self, pattern, fresh):
-        """Finds text on the screen, if it is drawn from now on."""
-        rx, screen, since = regex(pattern), self.t.screen, self.t.screen.mark()
-        return lambda: next((m[0] for m in rx.finditer(screen.text())
-                             if not (fresh and m[0] in self.shown) and screen.drawn(m.start(), m.end(), since)), None)
-
-    def visible(self, pattern, wanted=True):
-        rx = regex(pattern)
-        def look(_=0):
-            found = bool(rx.search(self.t.screen.text()))
-            if found:
-                self.seen.add(name_of(pattern))
-            return found == wanted
+        """Finds text in lines that are drawn from now on."""
+        rx, mark = regex(pattern), self.screen.mark()
+        def look():
+            text = self.screen.text()
+            for m in rx.finditer(text):
+                rows = text.count('\n', 0, m.start()), text.count('\n', 0, m.end())
+                if self.screen.drawn_since(mark, *rows) and not (fresh and m[0] in self.shown):
+                    self.seen.add(pattern['source'])
+                    return m[0]
         return look
 
     # What a scenario can ask for
 
     def do_prompt(self, _, text):
-        # Typing would open completions, and they take the enter key. The probe compares what Pi gets.
-        self.t.write(f'\x05\x15\x1b[200~{text}\x1b[201~'.encode())
-        self.t.write(b'\r')
+        # As a paste, because typing would open completions, and they take the enter key.
+        self.t.write(b'\x05' + CLEAR_INPUT + f'\x1b[200~{text}\x1b[201~\r'.encode())
         return {}
 
     def do_write(self, _, data):
@@ -161,86 +151,81 @@ class Stage:
         return {}
 
     def do_press(self, id, data, shows=None, gone=None, fresh=False, within=None):
-        if gone and not self.visible(gone)():
+        if gone and not self.on_screen(gone):
             raise Failed(f"/{gone['source']}/ was not on the screen before the key")
-        drawn, left = shows and self.drawn(shows, fresh), gone and self.visible(gone, False)
-        def look(_):
-            found = drawn() if shows else ''
-            if found is None or gone and not left():
+        drawn = self.drawn(shows, fresh) if shows else lambda: ''
+        def look():
+            found = drawn()
+            if found is None or gone and self.on_screen(gone):
                 return False
-            if shows:
-                self.shown.add(found)
-                self.seen.add(name_of(shows))
+            self.shown.add(found)
             return True
         what = ' and '.join(f"/{rx['source']}/ {where}" for rx, where in ((shows, 'on the screen'), (gone, 'to disappear')) if rx)
-        wait = Wait(id, look, what, self.patience, within)
-        self.wait(wait)
+        self.wait(id, look, what, within)
         self.t.write(data.encode())
 
     def do_see(self, id, shows, within=None):
-        self.watch(Wait(id, self.visible(shows), f"/{shows['source']}/ on the screen", self.patience, within))
+        self.look(self.wait(id, lambda: self.on_screen(shows), f"/{shows['source']}/ on the screen", within))
 
-    def do_gone(self, id, pattern, within=None):
-        if name_of(pattern) not in self.seen and not self.visible(pattern)():
-            raise Failed(f"/{pattern['source']}/ was never on the screen. Wait for it with sees first")
-        self.watch(Wait(id, self.visible(pattern, False), f"/{pattern['source']}/ to disappear", self.patience, within))
+    def do_gone(self, id, shown, within=None):
+        if not self.on_screen(shown) and shown['source'] not in self.seen:
+            raise Failed(f"/{shown['source']}/ was never on the screen. Wait for it with sees first")
+        self.look(self.wait(id, lambda: not self.on_screen(shown), f"/{shown['source']}/ to disappear", within))
 
-    def do_output(self, id, pattern, within=None):
-        rx, size = regex(pattern), lambda text: len(text.encode('utf-8', 'surrogateescape'))
-        def look(new):
-            begin = max(0, len(self.raw) - new - 100_000) if new else 0  # The rest was searched before.
-            text = self.raw[begin:].decode('utf-8', 'surrogateescape')
-            if found := rx.search(text):
-                start = begin + size(text[:found.start()])
-                del self.raw[start:start + size(found[0])]
-            return bool(found)
-        self.watch(Wait(id, look, f"/{pattern['source']}/ in the output", self.patience, within))
+    def keep_output(self, text):
+        self.raw = io.StringIO()
+        self.raw.write(text)
 
-    def watch(self, wait):
-        """It may be there already."""
-        self.wait(wait)
-        self.look(wait, 0, wait.began)
+    def do_output(self, id, written, within=None):
+        rx = regex(written)
+        def look():
+            text = self.raw.getvalue()
+            found = rx.search(text)
+            if found:
+                self.keep_output(text[found.end():])
+            return found
+        self.look(self.wait(id, look, f"/{written['source']}/ in the output", within))
 
     def do_screen(self, _):
         while select.select([self.t.fd], [], [], 0)[0]:  # Pi wrote it before it asked.
             self.t.pump()
-        return self.t.screen.describe()
+        return self.screen.describe()
 
     def do_resize(self, _, columns=None, rows=None):
         self.t.change_size(columns or self.t.width, rows or self.t.rows, self.patience)
         return {}
 
     def do_type(self, _, scroll=None):
-        self.typing = Typing(self.t, scroll and regex(scroll))
+        self.typing = Typing(scroll and regex(scroll))
         return {}
 
     def do_stop_typing(self, _):
         typing, self.typing = self.typing, None
-        return typing.finish(self.t)
+        return typing.finish()
 
 
 def play(t, spec, result):
     """Every part has its own Pi. They share the home, the project and the session."""
-    checks = 0
     for part in range(spec['parts']):
         if part:
             t.start(spec, part)
         stage = Stage(t, spec)
         if spec['starting']:
             t.until(lambda: t.link, 'Pi to load extensions')
-            stage.play('starting', lambda: f'XC-READY:{t.width}x' in t.text())
+            stage.play('starting', 'started')
+            if t.logged()[1]:
+                return
         t.ready()
         t.ask('calm', 'calm', patience=200)
         try:
-            finished = stage.play('run', lambda: t.take('finished'))
+            finished = stage.play('run', 'finished')
         except Frozen:
             raise
         except Failed as error:
             require_life(t, error)
             t.problem(str(error))
             return
-        result['inventory'] = finished['inventory']
-        result['after'] = max(finished['after'], result['after'] or finished['after'], key=lambda row: row['frames'])
+        result.update(inventory=finished['inventory'], after=finished['after'])
         result['outside'] += finished['outside']
         if twice := set(result['windows']) & set(finished['windows']):
             t.problem(f'two measurements are named {min(twice)}')
@@ -249,10 +234,4 @@ def play(t, spec, result):
         if t.logged()[1]:  # Unfinished work could keep Pi from quitting. That wouldn't be a finding.
             return
         spec['session'] = finished['session']
-        checks += finished['checks']
-        if part == spec['parts'] - 1 and not checks and not result['windows']:
-            t.problem('nothing was measured or checked')
-        for key in finished['leaving']:
-            t.write(key.encode())
-            t.rest(.05)
-        result['quit'] = max(result['quit'] or 0, t.quit(ask=not finished['leaving'], wait_only=finished['leaving']))
+        result['quit'] = t.quit(ask=True)

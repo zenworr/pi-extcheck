@@ -36,7 +36,6 @@ export default function (pi: any) {
   pi.registerShortcut("alt+s", { description: "Sends a message", handler: () => { pi.sendUserMessage("from the shortcut"); } });
   pi.on("before_provider_request", ({ payload }: any) => ({ ...payload, marked: true }));
   pi.on("after_provider_response", ({ status, headers }: any) => { seen.push(`${status} ${headers["x-left"]}`); });
-  pi.on("provider_stream_event", ({ data }: any) => { seen.push(data.kind); });
   pi.on("session_start", (_: unknown, ctx: any) => {
     ctx.ui.setStatus("greeting", `greeting=${pi.getFlag("greeting")} env=${process.env.FLOWS} starts=${pi.getFlag("greeting") && fs.existsSync("note.txt")}`);
   });

@@ -3,7 +3,7 @@
 Reads spec.json and writes result.json, both described in host/sandbox.py. Keys and clocks are here,
 outside Pi, so that a frozen Pi can't stop the clock. Runs with python3 -I and can't import neighbours.
 """
-import base64, fcntl, json, os, pty, re, resource, select, signal, socket, statistics, struct, subprocess, sys, termios, time
+import fcntl, json, os, pty, re, resource, select, signal, socket, statistics, struct, subprocess, sys, termios, time
 
 ANSI = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]|\x1b[=>]')
 CLEAR_INPUT, QUIT, BACKSPACE, PAGE_UP, SCROLL_TO_END = b'\x15', b'\x04', b'\x7f', b'\x1b[5~', b'\x1b[1;5F'
@@ -30,8 +30,7 @@ class Terminal:
         self.server.listen(1)
         self.problems, self.log, self.exhausted, self.memory_check = [], spec['log'], False, 0
         self.width, self.rows, self.fd, self.link = WIDE, HIGH, None, None
-        self.screen = None  # Scenarios want to look at it, see screen.py
-        self.heard, self.heard_at = lambda chunk: None, 0  # Called with everything Pi writes
+        self.viewer, self.heard_at = None, 0  # Scenarios look at everything Pi writes, see stage.py
         self.start(spec)
 
     def start(self, spec, part=0):
@@ -92,9 +91,8 @@ class Terminal:
             self.identify(chunk)
             self.buffer += chunk
             self.heard_at = now()
-            if self.screen:
-                self.screen.feed(chunk, self.heard_at)
-            self.heard(chunk)
+            if self.viewer:
+                self.viewer.hear(chunk)
         if self.server in ready:
             self.link = self.server.accept()[0]
         elif self.link in ready:
@@ -158,8 +156,8 @@ class Terminal:
             raise Failed('the window already has this size')
         self.events = [e for e in self.events if e['event'] != 'size']  # An old one says nothing about this change.
         self.width, self.rows = columns, rows
-        if self.screen:
-            self.screen.resize(columns, rows)
+        if self.viewer:
+            self.viewer.screen.resize(columns, rows)
         def change():
             self.set_size(self.fd)
             os.kill(self.proc.pid, signal.SIGWINCH)
@@ -219,18 +217,10 @@ class Terminal:
                 raise
         return self.event('settled', timeout)
 
-    def used(self):
-        """Seconds of processor time Pi has used."""
-        with open(f'/proc/{self.proc.pid}/stat') as f:
-            fields = f.read().rpartition(')')[2].split()
-        return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
-
-    def quit(self, ask=False, wait_only=False):
+    def quit(self, ask=False):
         """Returns how many seconds it took."""
         before = now()
-        if wait_only:
-            pass
-        elif ask:  # Whatever is open on the screen could take the keys.
+        if ask:  # Whatever is open on the screen could take the keys.
             self.send('quit')
         else:
             self.write(CLEAR_INPUT)
@@ -289,10 +279,9 @@ def create_home(spec, agent, packages):
         place, _, rest = name.partition('/')
         file = os.path.join(dict(project=spec['project'], agent=agent)[place], rest)
         os.makedirs(os.path.dirname(file), exist_ok=True)
-        with open(file, 'wb') as f:
-            data = content.encode() if isinstance(content, str) else base64.b64decode(content['base64'])
-            f.write(data)
-        if data[:2] == b'#!':
+        with open(file, 'w') as f:
+            f.write(content)
+        if content.startswith('#!'):
             os.chmod(file, 0o755)
     settings = f'{agent}/settings.json'
     own = {'tuiMode': 'fullscreen', 'compaction': {'enabled': False}, 'retry': {'enabled': False}, 'cacheWarming': 'off', 'packages': packages}
