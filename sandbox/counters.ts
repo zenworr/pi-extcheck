@@ -117,6 +117,7 @@ export function createCounters({ session, inside }: { session(): string; inside(
 
   /** Synchronous file access, and reads of the session file. Opening it is fine, and so is reading its end. */
   function countFiles() {
+    let inner = false; // Node reads some files with the functions below.
     const files = fs as any, isSession = (path: unknown) => String(path) === session();
     const readWhole = (by = caller()) => { if (by) add(row.ops, "readSession", by); };
     for (const m of ["readdirSync", "statSync", "writeFileSync", "appendFileSync"]) {
@@ -127,7 +128,8 @@ export function createCounters({ session, inside }: { session(): string; inside(
     files.readFileSync = function (...args: any[]) {
       const by = caller();
       if (by) add(row.ops, isSession(args[0]) ? "readSession" : "readFileSync", by);
-      return readFileSync.apply(this, args);
+      inner = true;
+      try { return readFileSync.apply(this, args); } finally { inner = false; }
     };
     files.readFile = function (...args: any[]) { if (isSession(args[0])) readWhole(); return readFile.apply(this, args); };
     files.promises.readFile = function (...args: any[]) { if (isSession(args[0])) readWhole(); return promised.apply(this, args); };
@@ -146,6 +148,7 @@ export function createCounters({ session, inside }: { session(): string; inside(
       if (file.bytes > fs.fstatSync(fd).size / 2) { readWhole(file.by); opened.delete(fd); }
     };
     files.openSync = function (...args: any[]) {
+      if (inner) return openSync.apply(this, args);
       const by = caller(), fd = openSync.apply(this, args);
       if (by) add(row.ops, "openSync", by);
       track(fd, isSession(args[0]) ? by : undefined);

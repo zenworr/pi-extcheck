@@ -365,6 +365,36 @@ def misuse(d, check):
          more='pi: { models: [{ id: "paid", cost: { input: 10, output: 0, cacheRead: 0, cacheWrite: 0 } }] },',
          extension='pi.on("message_end", ({ message }: any) => { if (message.role === "assistant") (globalThis as any).last = message; });')
     flow('Add { clock: "step" }'.replace('"', '\\"'), 'await t.measure("m", 3, async i => { await t.press(String(i), { shows: /./ }); await t.sees(/./); });')
+    # Two calls of one tool, of which only the first may fail.
+    twice = 'const p = t.prompt("hi"); await t.delta("s", { tool: "write_note", json: "{}", id: "a", mayFail: true }); await t.delta("s", { tool: "write_note", json: "{}", id: "b" }); await t.finish("s"); await p; t.check(true, "");'
+    flow('write_note failed', twice, model=first)
+    silent = 'pi.on("input", ({ text }: any) => text === "silent" ? { action: "handled" } : undefined);'
+    steered = 'const p = t.prompt("hi"); await t.delta("s", "x"); const q = t.prompt("silent"ENDS); await t.sleep(100); await t.press("other"); await t.press("alt+enter"); await t.sleep(100); await t.finish("s"); await p; await q; t.check(true, "");'
+    flow(r'ended \"unanswered\"', steered.replace('ENDS', ''), model=first, extension=silent)
+    flow('', steered.replace('ENDS', ', { ends: "unanswered" }'), code=0, model=first, extension=silent)
+    flow('', 'await t.prompt("one"); t.check(true, "");', code=0, extension='pi.on("input", () => ({ action: "transform", text: "two" }));')
+    steer = 'pi.registerCommand("dialog", { handler: async (_: string, ctx: any) => { const text = await ctx.ui.input("What?"); pi.sendUserMessage(text, { deliverAs: "steer" }); } });'
+    flow('', 'const p = t.prompt("hi"); await t.delta("s", "x"); const q = t.prompt("/dialog", { ends: "well" }); await t.sees(/What\\?/); await t.press("yes"); await t.press("enter"); await t.sleep(100); await t.finish("s"); await p; await q; t.check(true, "");',
+         code=0, model=first, extension=steer)
+    flow(r'Add { clock: \"step\" }', 'await t.measure("m", 1, async () => { const done = t.event("agent_settled"); await t.press("alt+s", { shows: /from the shortcut/ }); await done; }, { warmup: 0 });',
+         model='async (_, t) => { await t.sleep(150); return "Fine."; }')
+    direct = 'pi.registerShortcut("alt+j", { handler: async (ctx: any) => { const a = await ctx.modelRegistry.complete(ctx.model, { messages: [{ role: "user", content: "q", timestamp: 1 }] }, { sessionId: ctx.sessionManager.getSessionId() }); ctx.ui.notify("direct " + (a.content[0].text ?? a.content[0].name)); } });'
+    flow('', 'const p = t.prompt("hi"); await t.delta("s", "x"); await t.press("alt+j"); await t.delta("d", "y"); await t.delta("s", "z"); await t.finish("d"); await t.finish("s"); await p; await t.sees(/direct y/);',
+         code=0, model='({ kind, turn }, t) => { t.check(turn === 1, "counted alone"); return t.stream(kind === "other" ? "d" : "s"); }', extension=direct)
+    flow('', 'await t.press("alt+j"); await t.sees(/direct classify/);', code=0, model='(_, t) => t.call("classify", { a: 1 })', extension=direct)
+    flow(r'ended \"error\"', good, extension='pi.on("message_end", ({ message }: any) => message.role === "assistant" ? { message: { ...message, stopReason: "error", errorMessage: "changed" } } : undefined);')
+    flow('', 'const c = t.event("context"), b = t.event("before_agent_start"); await t.prompt("hi"); const { messages } = await c; t.check(messages.at(-1).role === "user" && !messages.some(m => m.role === "system") && (await b).systemPrompt.length > 100, "real events");', code=0)
+    flow('listens for turn_end', good, code=1, more='sizes: [1, 2], grows: "x", files: size => size === 1 ? { "project/small": "" } : {},',
+         extension='if (require("node:fs").existsSync("small")) pi.on("turn_end", () => {});')
+    flow('Accepted history passes', 'await t.measure("m", 2, () => t.prompt("hi"));', code=0, extension='pi.on("turn_end", () => {});', more='accept: [{ finding: "listens for turn_end", why: "test" }],')
+    flow('Reads the whole session file', 'await t.prompt("/read"); await t.sees(/was read/);', code=0,
+         extension='pi.registerCommand("read", { handler: async (_: string, ctx: any) => { require("node:fs").readFileSync(ctx.sessionManager.getSessionFile()); ctx.ui.notify("was read"); } });')
+    frames = 'pi.registerShortcut("alt+j", { handler: () => { const w = (s: string) => process.stdout.write(s); BODY } });'
+    flow('/RUNNING/ on the screen', 'await t.press("alt+j", { shows: /RUNNING/ });',
+         extension=frames.replace('BODY', 'setTimeout(() => { w("\\x1b[?20"); setTimeout(() => { w("26h\\x1b[3;1HRUNNING"); setTimeout(() => w("\\x1b[3;1HDONE   \\x1b[?2026l"), 20); }, 20); }, 300);'))
+    flow('/LOADED/ on the screen and /OLD/', 'await t.press("alt+k"); await t.sees(/OLD/); await t.press("alt+j", { shows: /LOADED/, gone: /OLD/ });',
+         extension='const show = (key: any, lines: any) => pi.registerShortcut(key, { handler: (ctx: any) => ctx.ui.setWidget("w", lines) }); show("alt+k", ["OLD"]);'
+                   ' pi.registerShortcut("alt+j", { handler: async (ctx: any) => { ctx.ui.setWidget("w", ["OLD LOADED"]); await new Promise(r => setTimeout(r, 200)); ctx.ui.setWidget("w", ["empty"]); } });')
     redact = 'pi.registerCommand("redact", { handler: async (_: string, ctx: any) => { const fs = await import("node:fs"), f = ctx.sessionManager.getSessionFile(), text = fs.readFileSync(f, "utf8");' \
              ' ctx.ui.notify("found " + text.includes("sample 0")); fs.writeFileSync(f, text.replace("sample 0", "redacted")); } });'
     flow('', 'await t.prompt("/redact"); await t.sees(/found true/); t.value("x", 1);', code=0, extension=redact)

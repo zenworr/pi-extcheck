@@ -18,15 +18,19 @@ export interface Script {
   answer(request: ModelRequest): Answer | Promise<Answer>;
   failed(error: unknown): void;
   /** The model has asked for a tool, and nobody cancelled that. */
-  called?(call: { id: string; name: string }): void;
+  called?(call: { id: string; name: string }, mayFail?: boolean): void;
   /** A main request, as the extensions' hooks left it. */
   sent?(payload: any): void;
   /** The session on the screen has started, reloaded or been replaced. */
   started?(): void;
   /** Pi and its extensions have finished handling an event. */
-  handled(event: any, session: string, kind: Kind): void;
+  handled(event: any, session: string, kind: Kind, original?: object): void;
   /** Something was entered in the prompt. */
-  submitted?(text: string, work: Promise<unknown>): void;
+  submitted?(text: string, go: () => unknown): Promise<unknown>;
+  /** The session on the screen gets a prompt, from Pi itself or from an extension. */
+  asked?<T>(text: string, own: boolean, go: () => T): T;
+  /** A message waits for the running reply. */
+  queued?(message: object): void;
   settled?(aborted: boolean): void;
   /** What the script is waiting for, to explain a timeout. */
   waiting?(): string[];
@@ -51,6 +55,7 @@ export function createProvider(script: Script, counters: Counters, kindOf: (sess
 
   async function respond(events: any, method: string, model: any, context: any, options: any = {}) {
     const session = options.sessionId ?? "", kind = options[DIRECT] ? "other" : kindOf(session), { signal } = options;
+    const called = kind === "other" ? undefined : script.called; // Whoever asked directly runs its tools itself.
     if (kind === "main") counters.row.requests++;
     // Real providers run the request hooks before the response hooks. The faux one does the opposite.
     const request = { messages: context.messages };
@@ -70,8 +75,8 @@ export function createProvider(script: Script, counters: Counters, kindOf: (sess
     }
     await options.onResponse?.({ status: answer.status ?? 200, headers: answer.headers ?? {} }, model);
     for (const event of answer.events ?? []) await options.onProviderStreamEvent?.(event, model);
-    if ("open" in answer) return answer.open(openReply(events, blank(model), signal, kind !== "other", answer, model, script.called));
-    if (!signal?.aborted) for (const block of answer.message.content) if (block.type === "toolCall") script.called?.(block);
+    if ("open" in answer) return answer.open(openReply(events, blank(model), signal, kind !== "other", answer, model, called));
+    if (!signal?.aborted) for (const block of answer.message.content) if (block.type === "toolCall") called?.(block);
     const faux = answer.slowly ? slow : fast;
     faux.setResponses([answer.message]);
     for await (const event of (faux.provider as any)[method](model, context, { ...options, onPayload: undefined, onResponse: undefined })) {
@@ -94,15 +99,16 @@ export function createProvider(script: Script, counters: Counters, kindOf: (sess
 }
 
 /** A piece of a reply. The JSON of a tool call can come in pieces too. */
-export type Piece = { text: string } | { thinking: string } | { tool: string; json: string };
+export type Piece = { text: string } | { thinking: string } | { tool: string; json: string; id?: string; mayFail?: boolean };
 
 /**
  * A reply that stays open. add and finish return once its session has processed them, so that a measurement can't miss
  * that work. `watched`: whether a session handles it. A summary goes straight to who asked for it.
  */
-function openReply(events: any, blank: any, signal: AbortSignal | undefined, watched: boolean, planned: Envelope & { stopReason?: string }, model: any, called?: (call: any) => void) {
+function openReply(events: any, blank: any, signal: AbortSignal | undefined, watched: boolean, planned: Envelope & { stopReason?: string }, model: any, called?: Script["called"]) {
+  const tolerated = new Set<string>(); // Calls that may fail
   const content: any[] = [], waiting = { delta: [] as (() => void)[], end: [] as (() => void)[] };
-  let last: { block: any; kind: "text" | "thinking" | "toolcall"; json: string; args?: ToolCallArgumentsStream } | undefined, over = false;
+  let last: { block: any; kind: "text" | "thinking" | "toolcall"; json: string; id?: string; args?: ToolCallArgumentsStream } | undefined, over = false;
   const snapshot = (more = {}) => ({ ...blank, stopReason: "pending", ...more, content: content.map(block => ({ ...block })) });
   const push = (type: string, more: object) => events.push({ type, contentIndex: content.length - 1, partial: snapshot(), ...more });
   const processed = (what: keyof typeof waiting) => watched ? new Promise<void>(resolve => waiting[what].push(resolve)) : Promise.resolve();
@@ -118,14 +124,15 @@ function openReply(events: any, blank: any, signal: AbortSignal | undefined, wat
   }
   function add(piece: Piece) {
     const kind = "tool" in piece ? "toolcall" : "thinking" in piece ? "thinking" : "text";
-    if (last?.kind !== kind || "tool" in piece && last.block.name !== piece.tool) {
+    if (last?.kind !== kind || "tool" in piece && (last.block.name !== piece.tool || last.id !== piece.id)) {
       close();
       const block: any = "tool" in piece ? fauxToolCall(piece.tool, {}) : kind === "thinking" ? { type: kind, thinking: "" } : { type: "text", text: "" };
       content.push(block);
-      last = { block, kind, json: "", args: kind === "toolcall" ? new ToolCallArgumentsStream() : undefined };
+      last = { block, kind, json: "", id: (piece as any).id, args: kind === "toolcall" ? new ToolCallArgumentsStream() : undefined };
       push(`${kind}_start`, {});
     }
     const { block } = last!, delta: string = (piece as any).json ?? (piece as any)[kind];
+    if ("tool" in piece && piece.mayFail) tolerated.add(block.id);
     if ("tool" in piece) { last!.json += delta; block.arguments = last!.args!.append(delta); } else block[kind] += delta;
     push(`${kind}_delta`, { delta });
   }
@@ -160,7 +167,7 @@ function openReply(events: any, blank: any, signal: AbortSignal | undefined, wat
       if (error) end("error", "error", { ...more, errorMessage: error });
       else {
         const asked = content.filter(block => block.type === "toolCall");
-        asked.forEach(call => called?.(call));
+        asked.forEach(call => called?.(call, tolerated.has(call.id)));
         end("done", stopReason ?? (asked.length ? "toolUse" : "stop"), more);
       }
       return processed("end");

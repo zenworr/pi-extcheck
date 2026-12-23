@@ -95,6 +95,7 @@ async function start() {
   function observe() {
     const { AgentSession, AgentSessionRuntime, ExtensionRunner, InteractiveMode } = Pi as any;
     after(AgentSessionRuntime.prototype, "setRebindSession", self => { runtime = self; });
+    if (spec.scenario) followPrompts(AgentSession.prototype);
     after(AgentSession.prototype, "prompt", (self, work) => {
       if (!isMain(self.sessionId)) return;
       prompts.add(work);
@@ -103,7 +104,7 @@ async function start() {
     });
     if (script.submitted) after(InteractiveMode.prototype, "setupEditorSubmitHandler", ({ defaultEditor }) => {
       const { onSubmit } = defaultEditor;
-      defaultEditor.onSubmit = (text: string) => { const work = Promise.resolve(onSubmit(text)); script.submitted!(text, work); return work; };
+      defaultEditor.onSubmit = (text: string) => script.submitted!(text, () => onSubmit(text));
     });
     if (spec.scenario) observeMore();
     // Extensions don't get these.
@@ -130,7 +131,7 @@ async function start() {
     };
     ExtensionRunner.prototype.emitMessageEnd = async function (event: any) {
       const result = await emitMessageEnd.call(this, event), session = this.sessionManager.getSessionId();
-      script.handled(event, session, kindOf(session));
+      script.handled(result ? { ...event, message: result } : event, session, kindOf(session), event.message);
       return result;
     };
     ExtensionRunner.prototype.emit = async function (event: any) {
@@ -147,24 +148,45 @@ async function start() {
     };
   }
 
+  /** Tells the script which prompt causes what. */
+  function followPrompts(prototype: any) {
+    for (const method of ["prompt", "steer", "followUp"]) {
+      const original = prototype[method];
+      if (!original) throw unsupported(`${method} is missing`);
+      prototype[method] = function (text: string, ...args: any[]) {
+        if (!isMain(this.sessionId)) return original.call(this, text, ...args);
+        followQueue(Object.getPrototypeOf(this.agent));
+        return script.asked!(text, args[0]?.source !== "extension", () => original.call(this, text, ...args));
+      };
+    }
+    after(prototype, "sendCustomMessage", self => followQueue(Object.getPrototypeOf(self.agent)));
+  }
+  const followed = new Set<object>();
+  function followQueue(agent: any) {
+    if (followed.has(agent)) return;
+    followed.add(agent);
+    for (const method of ["steer", "followUp"]) after(agent, method, (_, __, [message]) => script.queued!(message));
+  }
+
   /** Events with their own ways through Pi, and what goes wrong without Pi telling extensions. */
   function observeMore() {
     const { ExtensionRunner, ModelRegistry } = Pi as any, runner = ExtensionRunner.prototype;
-    const seen: Record<string, (args: any[]) => object[]> = {
+    const seen: Record<string, (args: any[], runner: any) => object[]> = {
       emitBoundary: ([event]) => [event],
       emitToolCall: ([event]) => [event],
       emitToolResult: ([event]) => [event],
       emitUserBash: ([event]) => [event],
       emitCacheWarmingDecision: ([event]) => [event],
-      emitContext: ([messages]) => [{ type: "context", messages }, { type: "context_with_system", messages }],
+      emitContext: ([messages]) => [{ type: "context", messages: messages.filter((m: any) => m.role !== "system") }, { type: "context_with_system", messages: [...messages] }],
       emitBeforeProviderRequest: ([payload]) => [{ type: "before_provider_request", payload }],
       emitBeforeProviderHeaders: ([headers]) => [{ type: "before_provider_headers", headers }],
-      emitBeforeAgentStart: ([trigger]) => [{ ...trigger, type: "before_agent_start" }],
+      emitBeforeAgentStart: ([trigger, systemPromptOptions], self) => [{ ...trigger, type: "before_agent_start", systemPromptOptions, get systemPrompt() { return self.createContext().getSystemPrompt(); } }],
       emitInput: ([text, images, source, streamingBehavior]) => [{ type: "input", text, images, source, streamingBehavior }],
       emitResourcesDiscover: ([cwd, reason]) => [{ type: "resources_discover", cwd, reason }],
     };
     for (const [method, events] of Object.entries(seen)) after(runner, method, (self, work, args) => {
-      const session = self.sessionManager.getSessionId(), tell = () => { for (const event of events(args)) script.handled(event, session, kindOf(session)); };
+      const session = self.sessionManager.getSessionId(), told = events(args, self); // Now, because Pi goes on to change what it gave.
+      const tell = () => { for (const event of told) script.handled(event, session, kindOf(session)); };
       work.then(tell, tell);
     });
     const { getShortcuts } = runner;

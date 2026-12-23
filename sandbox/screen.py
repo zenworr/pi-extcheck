@@ -25,19 +25,35 @@ class Screen:
     def __init__(self, columns, rows):
         self.columns, self.rows, self.row, self.column = columns, rows, 0, 0
         self.style, self.wrap, self.rest, self.decoder = PLAIN, True, '', codecs.getincrementaldecoder('utf-8')('replace')
-        self.pending, self.ready, self.clock, self.changes = bytearray(), 0, 0, [0] * rows
+        self.pending, self.ready, self.clock, self.wanted = bytearray(), 0, 0, None
+        self.arrivals = []  # [bytes still pending up to here, time]
         self.cells = [self.blank() for _ in range(rows)]
 
     def blank(self):
-        return [(' ', PLAIN)] * self.columns
+        return [(' ', PLAIN, 0)] * self.columns  # A character, its style, and when it was written
 
-    def feed(self, chunk):
+    def feed(self, chunk, at=0):
         """Pi clears and draws in one go, between two marks. A person never sees half of that, so it waits here for the end."""
-        begin = max(0, len(self.pending) - len(FRAME_END))
+        searched = len(self.pending) - len(FRAME_END)
         self.pending += chunk
-        end = self.pending.rfind(FRAME_END, begin)
-        open_at = self.pending.find(FRAME_START, max(end, self.ready - len(FRAME_START), 0))
-        self.ready = open_at if open_at >= 0 else len(self.pending)
+        self.arrivals.append((len(self.pending), at))
+        while (start := self.pending.find(FRAME_START, self.ready)) >= 0:
+            self.ready = start
+            end = self.pending.find(FRAME_END, max(searched, start))
+            if end < 0:
+                return
+            self.ready = end + len(FRAME_END)
+        cut = next((n for n in range(len(FRAME_START) - 1, 0, -1) if self.pending.endswith(FRAME_START[:n])), 0)
+        self.ready = max(self.ready, len(self.pending) - cut)
+
+    def frames(self):
+        """Draws one frame at a time, because some are only visible for a moment. Yields when each arrived."""
+        while self.ready:
+            end = self.pending.find(FRAME_END, 0, self.ready)
+            end = end + len(FRAME_END) if end >= 0 else self.ready
+            at = next(at for length, at in self.arrivals if length >= end)
+            self.draw(end)
+            yield at
 
     def mark(self):
         """For `drawn`."""
@@ -45,27 +61,39 @@ class Screen:
         self.clock += 1
         return self.clock
 
-    def drawn(self, first, last, since):
-        """Whether something was written to one of these rows since a mark."""
-        return any(change >= since for change in self.changes[first:last + 1])
+    def drawn(self, start, end, since):
+        """Whether a part of the text was written since a mark."""
+        begin = 0
+        for line in self.cells:
+            after = begin + len(self.line(line)) + 1
+            if begin < end and after > start:
+                at = begin
+                for c, _, clock in line:
+                    if clock >= since and c.strip() and at < end and at + len(c) > start:
+                        return True
+                    at += len(c)
+            begin = after
+        return False
 
     def resize(self, columns, rows):
+        """Pi clears the screen and draws it again. Until then, a person sees the old one."""
         self.draw()
-        self.changes = (self.changes + [0] * rows)[:rows]
-        self.columns, self.rows = columns, rows
-        self.cells = [(line + self.blank())[:columns] for line in self.cells[:rows]] + [self.blank() for _ in range(rows - len(self.cells))]
-        self.row, self.column = min(self.row, rows - 1), min(self.column, columns - 1)
+        self.wanted = columns, rows
 
     def text(self):
         self.draw()
-        return '\n'.join(''.join(c for c, _ in line).rstrip() for line in self.cells)
+        return '\n'.join(map(self.line, self.cells))
+
+    @staticmethod
+    def line(cells):
+        return ''.join(cell[0] for cell in cells).rstrip()
 
     def describe(self):
         """Lines, and the pieces of each as [column, text, style]."""
         text, styled = self.text(), []
         for line in self.cells:
             pieces, whole = [], True
-            for column, (c, style) in enumerate(line):
+            for column, (c, style, _) in enumerate(line):
                 if not c:
                     continue
                 if pieces and pieces[-1][2] == style and whole:
@@ -76,13 +104,15 @@ class Screen:
             styled.append(pieces)
         return dict(lines=text.split('\n'), styled=styled, cursor=dict(row=self.row, column=self.column))
 
-    def draw(self):
+    def draw(self, end=None):
         """Works off what has arrived. Only when somebody looks, because it takes time."""
         if not self.ready:
             return
-        data = self.rest + self.decoder.decode(self.pending[:self.ready])
-        del self.pending[:self.ready]
-        self.ready = 0
+        end = end or self.ready
+        data = self.rest + self.decoder.decode(self.pending[:end])
+        del self.pending[:end]
+        self.ready -= end
+        self.arrivals = [(length - end, at) for length, at in self.arrivals if length > end]
         cut = UNFINISHED.search(data)
         self.rest, data = (data[cut.start():], data[:cut.start()]) if cut and len(data) - cut.start() < 100_000 else ('', data)
         for token in TOKEN.finditer(data):
@@ -106,12 +136,10 @@ class Screen:
             self.row += 1
         else:
             self.cells = self.cells[1:] + [self.blank()]
-            self.changes = [self.clock] * self.rows
 
     def put(self, text):
-        self.changes[self.row] = self.clock
         if text.isascii() and self.column + len(text) <= self.columns:
-            self.cells[self.row][self.column:self.column + len(text)] = [(c, self.style) for c in text]
+            self.cells[self.row][self.column:self.column + len(text)] = [(c, self.style, self.clock) for c in text]
             self.column += len(text)
             return
         joined = False
@@ -123,9 +151,9 @@ class Screen:
                 at = max(0, self.column - 1)
                 while at and not line[at][0]:
                     at -= 1
-                line[at] = (line[at][0] + c, line[at][1])
+                line[at] = (line[at][0] + c, line[at][1], self.clock)
                 if c == '\ufe0f' and at == self.column - 1 and self.column < self.columns:  # The emoji form is wide.
-                    line[self.column] = ('', self.style)
+                    line[self.column] = ('', self.style, self.clock)
                     self.column += 1
                 continue
             if self.column + wide > self.columns:
@@ -135,10 +163,9 @@ class Screen:
                     self.column = 0
                     self.down()
                     line = self.cells[self.row]
-                    self.changes[self.row] = self.clock
-            line[self.column] = (c, self.style)
+            line[self.column] = (c, self.style, self.clock)
             if wide == 2:
-                line[self.column + 1] = ('', self.style)
+                line[self.column + 1] = ('', self.style, self.clock)
             self.column += wide
 
     def extends(self, c):
@@ -178,7 +205,11 @@ class Screen:
             self.erase(final, numbers[0])
 
     def erase(self, final, mode):
-        self.changes[self.row] = self.clock
+        if final == 'J' and mode == 2 and self.wanted:
+            (self.columns, self.rows), self.wanted = self.wanted, None
+            self.cells = [self.blank() for _ in range(self.rows)]
+            self.row, self.column = min(self.row, self.rows - 1), min(self.column, self.columns - 1)
+            return
         line, blank = self.cells[self.row], self.blank()
         if mode in (0, 1):
             keep_left = mode == 0
@@ -188,7 +219,6 @@ class Screen:
             others = range(self.rows) if final == 'J' else (self.row,)
         for row in others:
             self.cells[row] = self.blank()
-            self.changes[row] = self.clock
 
     def paint(self, given):
         """Colours are a number of the palette, such as "42", or "#rrggbb"."""

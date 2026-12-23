@@ -116,8 +116,9 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
         if (error && typeof error === "object") error.ofScenario = true;
         throw error;
       };
-      if (current?.presses.length && WAITS.has(what)) current.waited = true;
-      return work(...args).then(result => { if (PROOF.has(what)) checks++; return result; }, failed).finally(() => unfinished.delete(key));
+      const note = () => { if (current?.presses.length && WAITS.has(what)) current.waited = true; };
+      note(); // It can start before the key and end after it.
+      return work(...args).then(result => { note(); if (PROOF.has(what)) checks++; return result; }, failed).finally(() => unfinished.delete(key));
     };
   }
 
@@ -145,9 +146,7 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
     fail: (error, options) => ({ ...options, error }),
     stream: (name, options) => ({ ...options, stream: name }),
     delta: tracked("delta", async (name, piece) => {
-      const stream = live(name);
-      if (typeof piece !== "string" && "tool" in piece && piece.mayFail) tolerated.add(piece.tool);
-      await (await stream.opened.promise).add(typeof piece === "string" ? { text: piece } : piece);
+      await (await live(name).opened.promise).add(typeof piece === "string" ? { text: piece } : piece);
       await nextFrame();
     }),
     finish: tracked("finish", async (name, { calls = [], ...options } = {}) => {
@@ -251,7 +250,7 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
   };
 
   const turns = new Map<string, number>();
-  const pendingCalls = new Map<string, { name: string; mayFail: boolean }>(), allowed = new Set<string>(), tolerated = new Set<string>(); // By id, and streamed ones by name
+  const pendingCalls = new Map<string, { name: string; mayFail: boolean }>(), allowed = new Set<string>(); // By id
   const openReplies = new Map<string, OpenReply>(); // By session
   let starting: Promise<unknown> = Promise.resolve();
 
@@ -287,8 +286,8 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
   }
 
   async function answer(request: ModelRequest): Promise<Answer> {
-    const { session, kind } = request, turn = (turns.get(session) ?? 0) + 1;
-    turns.set(session, turn);
+    const { session, kind } = request, counted = kind === "other" ? `other ${session}` : session, turn = (turns.get(counted) ?? 0) + 1;
+    turns.set(counted, turn);
     const result = await scenario.model(Object.assign(request, { agent: kind === "agent", sessionId: session, turn }), t);
     const replies = (Array.isArray(result) ? result : [result]).map((r): Reply => typeof r === "string" ? { text: r } : r);
     if (!replies.length || !replies.every(r => r && REPLIES.some(key => key in r))) throw Error(`model returned no reply for turn ${turn}`);
@@ -300,8 +299,7 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
       open(reply) {
         const stream = streams.get(first.stream);
         Object.assign(stream, { name: first.stream, agent: kind === "agent" });
-
-        openReplies.set(session, reply);
+        if (kind !== "other") openReplies.set(session, reply);
         void reply.over.then(how => {
           if (how !== "cancelled") return;
           if (streams.get(stream.name) === stream) streams.delete(stream.name);
@@ -326,14 +324,14 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
       },
     },
     answer,
-    called({ id, name }) { pendingCalls.set(id, { name, mayFail: allowed.has(id) || tolerated.has(name) }); },
+    called({ id, name }, mayFail = false) { pendingCalls.set(id, { name, mayFail: mayFail || allowed.has(id) }); },
     failed(error) {
       problem(`the model script failed: ${messageOf(error).slice(0, 300)}`);
       setTimeout(stopped.resolve, 500); // Others usually fail for the same reason. Nobody will open the barriers now.
     },
-    handled(event, session, kind) {
+    handled(event, session, kind, original) {
       if (kind !== "other") openReplies.get(session)?.handled(event);
-      if (kind === "main") prompts.handled(event);
+      if (kind === "main") prompts.handled(event, original);
       for (const look of [...waiters]) look(event, session, kind);
       const call = event.type === "tool_execution_end" && pendingCalls.get(event.toolCallId);
       if (!call) return;
@@ -341,6 +339,8 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
       if (event.isError && !call.mayFail) problem(`${call.name} failed: ${contentText(event.result?.content ?? []).slice(0, 200)}`);
     },
     submitted: prompts.submitted,
+    asked: prompts.asked,
+    queued: prompts.queued,
     settled: prompts.settled,
     waiting: () => [...new Set(unfinished.values())],
     exit() {

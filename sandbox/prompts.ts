@@ -1,15 +1,20 @@
 // Follows what is entered in the prompt until everything it caused is over, and how the model's replies ended.
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Host } from "./probe.ts";
 import type { Ending } from "./types.d.ts";
 
 interface Outcome { ending: Ending; detail: string }
-interface Submission { text: string; command: boolean; asked: boolean; outcome?: Outcome }
+interface Submission { text: string; open: boolean; started: boolean; outcomes: Outcome[] }
 const TAKEN_WITHIN_MS = 10_000;
 const UNANSWERED: Outcome = { ending: "unanswered", detail: "" };
 const bare = (text: string) => text.replace(/\s+/g, ""); // The editor changes tabs and spaces at the ends.
 
 export function trackPrompts(host: Host, enter: (text: string) => Promise<unknown>) {
-  const open: Submission[] = [], takers: PromiseWithResolvers<{ text: string; work: Promise<unknown> }>[] = [];
+  const cause = new AsyncLocalStorage<Submission>(); // Also reaches what commands and handlers send later
+  const queued = new WeakMap<object, Submission | undefined>(); // Messages sent while a reply is running
+  const taking: { submission: Submission; taken: PromiseWithResolvers<{ text: string; work: Promise<unknown> }> }[] = [];
+  const entered: Submission[] = []; // Taken by the editor. Pi's main loop picks them up without their context.
+  const answering = new Set<Submission>(); // Whose messages the current run has got
   let reply: Outcome | undefined; // The last one of the current run
   let unclaimed: Outcome[] = [], arrived = () => {}; // Of runs that belong to no prompt
 
@@ -26,35 +31,36 @@ export function trackPrompts(host: Host, enter: (text: string) => Promise<unknow
 
   /** `wanted` has to occur. Beside it, only replies that went well are fine. */
   function require(what: string, outcomes: Outcome[], wanted: Ending[]) {
-    const wrong = outcomes.find(o => !wanted.includes(o.ending) && o.ending !== "well")
-      ?? (outcomes.some(o => wanted.includes(o.ending)) ? undefined : outcomes[0]);
+    const all = outcomes.length ? outcomes : [UNANSWERED];
+    const wrong = all.find(o => !wanted.includes(o.ending) && o.ending !== "well") ?? (all.some(o => wanted.includes(o.ending)) ? undefined : all[0]);
     if (wrong) throw Error(`${what} ended "${wrong.ending}"${wrong.detail && `: ${wrong.detail}`}, not "${wanted[0]}"`);
   }
+  const joins = (submission?: Submission) => { if (submission?.open) answering.add(submission); };
 
   return {
     idle,
     async prompt(text: string, { ends }: { ends?: Ending } = {}) {
-      const submission: Submission = { text, command: /^[/!]/.test(text), asked: false };
-      const name = `"${text.slice(0, 60)}"`, taken = Promise.withResolvers<{ text: string; work: Promise<unknown> }>(), before = unclaimed.length;
-      taken.promise.catch(() => {}); // The first error counts.
-      takers.push(taken);
-      open.push(submission);
+      const submission: Submission = { text, open: true, started: false, outcomes: [] };
+      const name = `"${text.slice(0, 60)}"`, entry = { submission, taken: Promise.withResolvers<{ text: string; work: Promise<unknown> }>() };
+      entry.taken.promise.catch(() => {}); // The first error counts.
+      taking.push(entry);
       let timer: any;
       try {
         await enter(text);
-        timer = setTimeout(() => taken.reject(Error(`Pi did not take the prompt ${name}. Something else may have the keyboard`)), TAKEN_WITHIN_MS);
-        const entered = await taken.promise;
-        if (bare(entered.text) !== bare(text)) throw Error(`Pi got "${entered.text.slice(0, 80)}" instead of the prompt ${name}. Was there text in the editor?`);
-        await entered.work;
+        timer = setTimeout(() => entry.taken.reject(Error(`Pi did not take the prompt ${name}. Something else may have the keyboard`)), TAKEN_WITHIN_MS);
+        const got = await entry.taken.promise;
+        if (bare(got.text) !== bare(text)) throw Error(`Pi got "${got.text.slice(0, 80)}" instead of the prompt ${name}. Was there text in the editor?`);
+        await got.work;
         await idle();
       } finally {
         clearTimeout(timer);
-        if (takers.includes(taken)) takers.splice(takers.indexOf(taken), 1);
-        open.splice(open.indexOf(submission), 1);
+        submission.open = false;
+        for (const list of [taking, entered] as unknown[][]) {
+          const at = list.findIndex(item => item === entry || item === submission);
+          if (at >= 0) list.splice(at, 1);
+        }
       }
-      // A command's own messages belong to it.
-      const outcomes = submission.command ? unclaimed.splice(before) : submission.outcome ? [submission.outcome] : [];
-      require(name, outcomes.length ? outcomes : [UNANSWERED], ends ? [ends] : submission.command ? ["well", "unanswered"] : ["well"]);
+      require(name, submission.outcomes, ends ? [ends] : /^[/!]/.test(text) ? ["well", "unanswered"] : ["well"]);
     },
     async settle({ ends = "well", within = 30 }: { ends?: Ending; within?: number } = {}) {
       await idle();
@@ -64,28 +70,37 @@ export function trackPrompts(host: Host, enter: (text: string) => Promise<unknow
         clearTimeout(timer);
         await idle();
       }
-      const outcomes = unclaimed.splice(0);
-      require("a reply that no prompt asked for", outcomes.length ? outcomes : [UNANSWERED], [ends]);
+      require("a reply that no prompt asked for", unclaimed.splice(0), [ends]);
     },
-    submitted(text: string, work: Promise<unknown>) { takers.shift()?.resolve({ text, work }); },
-    handled({ type, message }: any) {
+    /** The editor hands over its text. */
+    submitted(text: string, go: () => unknown) {
+      const entry = taking.shift();
+      if (entry) entered.push(entry.submission);
+      const work = Promise.resolve(entry ? cause.run(entry.submission, go) : go());
+      entry?.taken.resolve({ text, work });
+      return work;
+    },
+    /** The session on the screen gets a prompt. */
+    asked<T>(text: string, own: boolean, go: () => T): T {
+      const submission = cause.getStore() ?? (own ? entered.find(s => !s.started && bare(s.text) === bare(text)) : undefined);
+      if (submission) submission.started = true;
+      return submission ? cause.run(submission, go) : go();
+    },
+    queued(message: object) { queued.set(message, cause.getStore()); },
+    handled({ type, message }: any, original = message) {
+      if (type === "agent_start") joins(cause.getStore());
       if (type !== "message_end") return;
-      if (message.role === "user") {
-        // Extensions can send messages in between, and can change the text.
-        const waiting = open.filter(s => !s.command && !s.asked), said = bare(JSON.stringify(message.content));
-        const next = waiting.find(s => said.includes(bare(JSON.stringify(s.text)).slice(1, -1))) ?? waiting[0];
-        if (next) next.asked = true;
-      }
+      if (queued.has(original)) joins(queued.get(original));
       if (message.role !== "assistant") return;
       const ending = message.stopReason === "error" || message.stopReason === "aborted" ? message.stopReason : "well";
       reply = { ending, detail: message.errorMessage ?? "" };
     },
     settled(aborted: boolean) {
-      const ended = aborted ? { ending: "aborted" as const, detail: "" } : reply;
+      const ended = aborted ? { ending: "aborted" as const, detail: "" } : reply, own = [...answering].filter(s => s.open);
       reply = undefined;
+      answering.clear();
       if (!ended) return;
-      const own = open.filter(s => s.asked && !s.outcome);
-      for (const s of own) s.outcome = ended;
+      for (const s of own) s.outcomes.push(ended);
       if (!own.length) { unclaimed.push(ended); arrived(); }
     },
     /** A reply that went wrong without anybody waiting for it. */

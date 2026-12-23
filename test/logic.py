@@ -326,8 +326,28 @@ class ScreenRules(unittest.TestCase):
         since = screen.mark()
         screen.feed(b'\x1b[1;1Hone')
         screen.text()
-        self.assertTrue(screen.drawn(0, 0, since))
-        self.assertFalse(screen.drawn(1, 1, since))
+        self.assertTrue(screen.drawn(0, 3, since))
+        self.assertFalse(screen.drawn(4, 7, since))
+        screen.feed(b'\x1b[2;9H7')
+        self.assertEqual(screen.text(), 'one\ntwo     7\n\n')
+        self.assertFalse(screen.drawn(4, 7, since), 'only the end of the row is new')
+        self.assertTrue(screen.drawn(12, 13, since))
+
+    def test_the_old_screen_stays_until_pi_has_drawn_the_new_size(self):
+        screen = self.after('one\r\ntwo\r\nthree')
+        screen.resize(10, 2)
+        self.assertIn('three', screen.text())
+        screen.feed(b'\x1b[?2026h\x1b[2J\x1b[1;1Hthree')
+        self.assertIn('three', screen.text())
+        screen.feed(b'\x1b[?2026l')
+        self.assertEqual(screen.text(), 'three\n')
+
+    def test_a_frame_that_is_soon_gone(self):
+        screen, seen = self.after(), []
+        screen.feed(b''.join(b'\x1b[?2026h\x1b[2J\x1b[H%s\x1b[?2026l' % word for word in (b'loading', b'done')))
+        for _ in screen.frames():
+            seen.append(screen.line(screen.cells[0]))
+        self.assertEqual(seen, ['loading', 'done'])
 
     def test_colours(self):
         pieces = self.after('\x1b[1;38;2;255;0;0mred\x1b[0m \x1b[48;5;42mx').describe()['styled'][0]

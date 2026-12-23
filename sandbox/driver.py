@@ -93,7 +93,7 @@ class Terminal:
             self.buffer += chunk
             self.heard_at = now()
             if self.screen:
-                self.screen.feed(chunk)
+                self.screen.feed(chunk, self.heard_at)
             self.heard(chunk)
         if self.server in ready:
             self.link = self.server.accept()[0]
@@ -263,7 +263,8 @@ def command(spec):
     """Creates Pi's settings and returns the command that starts it."""
     home = os.environ['HOME']
     agent = f'{home}/agent'
-    os.makedirs(f"{spec['project']}/.git", exist_ok=True)
+    if not os.path.lexists(f"{spec['project']}/.git"):  # In a worktree it's a file.
+        os.mkdir(f"{spec['project']}/.git")
     paths, packages = [*spec['companions'], *(e['path'] for e in spec['extensions'])], []
     if spec['mode'] == 'scenario':
         # Subagents only get installed packages, not what -e loads.

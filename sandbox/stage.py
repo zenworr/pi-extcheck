@@ -1,5 +1,5 @@
 """Does what a scenario inside Pi asks for: presses keys, watches the screen, and types in between."""
-import re, select
+import itertools, re, select
 from driver import (BACKSPACE, CLEAR_INPUT, PAGE_UP, SCROLL_TO_END, Failed, Frozen, now, regex, require_life)
 from screen import Screen
 
@@ -42,7 +42,7 @@ def name_of(pattern):
 
 
 class Wait:
-    """Something a scenario waits for. `look` gets each piece of output and says whether it's there."""
+    """Something a scenario waits for. `look` gets the number of new bytes and says whether it's there."""
 
     def __init__(self, id, look, what, patience, within=None):
         self.id, self.look, self.what, self.within, self.began, self.used = id, look, what, within, now(), None
@@ -56,7 +56,7 @@ class Stage:
         self.unarmed = not spec['extensions']  # --prove: one failure is all it has to show.
         self.freeze = 60 if spec['nodeArgs'] else 5  # A huge session can block Pi for long.
         self.patience = 3 if spec['swallowKeys'] or self.unarmed else min(30, self.timeout)
-        self.raw = bytearray()
+        self.raw, self.unseen, self.unseen_since = bytearray(), 0, None  # Bytes nobody has looked at yet
         t.screen, t.heard = Screen(t.width, t.rows), self.hear
 
     def play(self, op, over):
@@ -102,13 +102,20 @@ class Stage:
         self.raw += chunk
         if len(self.raw) > 8_000_000:
             del self.raw[:4_000_000]
-        for wait in self.waits[:]:
-            self.look(wait, chunk)
+        self.unseen += len(chunk)
+        self.unseen_since = self.unseen_since or now()
+        # Drawing takes time. Reading late what comes next would make Pi look slow.
+        if not self.waits or select.select([self.t.fd], [], [], 0)[0] and now() < self.unseen_since + .05:
+            return
+        for at in itertools.chain(self.t.screen.frames(), [self.t.heard_at]):
+            for wait in self.waits[:]:
+                self.look(wait, self.unseen, at)
+        self.unseen, self.unseen_since = 0, None
 
-    def look(self, wait, chunk):
-        if wait in self.waits and wait.look(chunk):
+    def look(self, wait, new, at):
+        if wait in self.waits and wait.look(new):
             self.waits.remove(wait)
-            self.t.send('answer', id=wait.id, ms=max(0, self.t.heard_at - wait.began) * 1000)
+            self.t.send('answer', id=wait.id, ms=max(0, at - wait.began) * 1000)
 
     def wait(self, wait):
         self.waits.append(wait)
@@ -127,22 +134,14 @@ class Stage:
             wait.used, wait.check = self.t.used(), min(wait.end, now() + 3)
 
     def drawn(self, pattern, fresh):
-        """Text on the screen, if it is drawn from now on."""
+        """Finds text on the screen, if it is drawn from now on."""
         rx, screen, since = regex(pattern), self.t.screen, self.t.screen.mark()
-        def look(_):
-            text = screen.text()
-            for m in rx.finditer(text):
-                first = text.count('\n', 0, m.start())
-                if screen.drawn(first, first + m[0].count('\n'), since) and not (fresh and m[0] in self.shown):
-                    self.shown.add(m[0])
-                    self.seen.add(name_of(pattern))
-                    return True
-            return False
-        return look
+        return lambda: next((m[0] for m in rx.finditer(screen.text())
+                             if not (fresh and m[0] in self.shown) and screen.drawn(m.start(), m.end(), since)), None)
 
     def visible(self, pattern, wanted=True):
         rx = regex(pattern)
-        def look(_=b''):
+        def look(_=0):
             found = bool(rx.search(self.t.screen.text()))
             if found:
                 self.seen.add(name_of(pattern))
@@ -162,15 +161,17 @@ class Stage:
         return {}
 
     def do_press(self, id, data, shows=None, gone=None, fresh=False, within=None):
-        looks = [self.drawn(shows, fresh)] if shows else []
-        if gone:
-            if not self.visible(gone)():
-                raise Failed(f"/{gone['source']}/ was not on the screen before the key")
-            looks.append(self.visible(gone, False))
-        left = looks[:]
-        def look(chunk):
-            left[:] = [look for look in left if not look(chunk)]
-            return not left
+        if gone and not self.visible(gone)():
+            raise Failed(f"/{gone['source']}/ was not on the screen before the key")
+        drawn, left = shows and self.drawn(shows, fresh), gone and self.visible(gone, False)
+        def look(_):
+            found = drawn() if shows else ''
+            if found is None or gone and not left():
+                return False
+            if shows:
+                self.shown.add(found)
+                self.seen.add(name_of(shows))
+            return True
         what = ' and '.join(f"/{rx['source']}/ {where}" for rx, where in ((shows, 'on the screen'), (gone, 'to disappear')) if rx)
         wait = Wait(id, look, what, self.patience, within)
         self.wait(wait)
@@ -186,8 +187,8 @@ class Stage:
 
     def do_output(self, id, pattern, within=None):
         rx, size = regex(pattern), lambda text: len(text.encode('utf-8', 'surrogateescape'))
-        def look(chunk):
-            begin = max(0, len(self.raw) - len(chunk) - 10_000) if chunk else 0  # The rest was searched before.
+        def look(new):
+            begin = max(0, len(self.raw) - new - 100_000) if new else 0  # The rest was searched before.
             text = self.raw[begin:].decode('utf-8', 'surrogateescape')
             if found := rx.search(text):
                 start = begin + size(text[:found.start()])
@@ -197,9 +198,8 @@ class Stage:
 
     def watch(self, wait):
         """It may be there already."""
-        self.t.heard_at = now()
         self.wait(wait)
-        self.look(wait, b'')
+        self.look(wait, 0, wait.began)
 
     def do_screen(self, _):
         while select.select([self.t.fd], [], [], 0)[0]:  # Pi wrote it before it asked.

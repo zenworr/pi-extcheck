@@ -134,8 +134,8 @@ export interface Tools {
   fail(message: string, options?: Envelope): Reply;
   /** A reply that stays open. Continue it with delta and finish, which wait until its session has processed them. */
   stream(name: string, options?: Envelope): Reply;
-  /** More text, thinking, or a piece of a tool call's JSON. */
-  delta(name: string, piece: string | { thinking: string } | { tool: string; json: string; mayFail?: boolean }): Promise<void>;
+  /** More text, thinking, or a piece of a tool call's JSON. Two calls of the same tool in a row need different ids. */
+  delta(name: string, piece: string | { thinking: string } | { tool: string; json: string; id?: string; mayFail?: boolean }): Promise<void>;
   finish(name: string, options?: { calls?: Reply[]; stopReason?: "stop" | "length" | "toolUse"; error?: string; usage?: Envelope["usage"] }): Promise<void>;
   /** Wait until this reply is cancelled, for example after pressing escape. */
   cancelled(name: string): Promise<void>;
@@ -152,12 +152,12 @@ export interface Tools {
   /** Wait for replies that no prompt asked for, for example after a shortcut. */
   settle(options?: Within & { ends?: Ending }): Promise<void>;
   /** Wait for the next event of this type after Pi's extensions have handled it. Names are those of pi.on. Call it
-   * before the action that causes the event. Some, such as turn_end, only happen if an extension listens. */
+   * before the action that causes the event. It has what Pi gives the first handler. Some, such as turn_end, only happen if an extension listens. */
   event(type: string, options?: Within & { match?: (event: any, sessionId: string) => unknown; from?: Request["kind"] }): Promise<any>;
 
   // The terminal
   /** Press a key, with the names of Pi's keybindings (down, escape, pageUp, ctrl+shift+x), or enter text. Waits until
-   * text drawn after it is on the screen, and until other text is gone.
+   * text drawn after it is on the screen, and other text is gone at the same time.
    * `fresh` needs text that no earlier press has shown, so that a redraw for another reason doesn't count.
    * It's on inside `measure`. Turn it off only if the same text has to appear again, and then use --prove. */
   press(key: string, options?: Within & { shows?: RegExp; gone?: RegExp; fresh?: boolean }): Promise<void>;

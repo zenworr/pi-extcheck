@@ -269,19 +269,25 @@ def count_work(runner):
     old = runner.play('old', runner.last, count=True) if 'old' in runner.versions else None
     counted = runner.each_size(lambda i: runner.play('new', i, count=True))
     small, large = counted[0], counted[-1]
-    for name, window in large['windows'].items():
+    reported = set()  # The same place at the other size is no news.
+    for index, run in list(enumerate(counted))[::-1]:
+        for name, window in run['windows'].items():
+            if window['kind'] != 'value':
+                judge_history(runner, name, window, old and old['windows'][name], index, reported)
+        judge_rest(runner, run['outside'], old['outside'] if old else [], index, reported)
+    for name, window in large['windows'].items() if runner.last else ():
         if window['kind'] != 'value':
-            reference = old and old['windows'][name]
-            judge_history(runner, name, window, reference)
-            if runner.last:
-                judge_reads(runner, name, window, small['windows'][name], reference)
-    judge_rest(runner, large['outside'], old['outside'] if old else [])
+            judge_reads(runner, name, window, small['windows'][name], old and old['windows'][name])
     frames = max(run['after']['frames'] for run in counted)
     if frames > 3 + (old['after']['frames'] if old else 0):
         runner.findings.add('warn', 'Keeps redrawing the screen after the scenario', f'{frames} redraws in half a second')
 
 
-def judge_rest(runner, rows, old):
+def entries_of(runner, index):
+    return max(DEFAULT_ENTRIES, runner.sessions[index].entries)  # From a tiny session, the estimate would mean nothing.
+
+
+def judge_rest(runner, rows, old, index, reported):
     """History passes outside of measurements. Reading it once, to open something, can be fine, so only a pass that Pi makes for a listener is a problem."""
     findings, sources = runner.findings, runner.sources
     counted, before = ({key: sum(h.get(key, 0) for h in tables) for key in {k for h in tables for k in h}}
@@ -292,10 +298,13 @@ def judge_rest(runner, rows, old):
             spent[cause] = spent.get(cause, 0) + ms
     added = added_passes(counted, before, sources, 1.1 if old else 1)
     for cause, methods in added.items():
+        if (REST, cause) in reported:
+            continue
+        reported.add((REST, cause))
         times = max(methods.values())
-        cost = cost_in_huge_session({cause: methods}, counted, spent, max(DEFAULT_ENTRIES, runner.sessions[runner.last].entries)) / times
+        cost = cost_in_huge_session({cause: methods}, counted, spent, entries_of(runner, index)) / times
         work = passes_of(runner.versions['new'], sources, cause, methods, 'in all')
-        where, price = f'Goes through the whole session history in {REST}', f'In a 4 GB session roughly {about(cost)} each time'
+        where, price = f'Goes through the whole session history in {REST}', 'Reads the whole session file' if 'readSession' in methods else f'In a 4 GB session roughly {about(cost)} each time'
         if excuse := findings.excuse(work):
             findings.add('note', f'Accepted history passes in {REST}', work, excuse['why'])
         else:
@@ -306,27 +315,26 @@ def repetitions(window):
     return 1 if window['kind'] == 'typing' else len(window['samples'])
 
 
-def judge_history(runner, name, window, old):
-    findings, short = runner.findings, runner.sources.short
+def judge_history(runner, name, window, old, index, reported):
+    findings = runner.findings
     counted, ratio = history(window['work']['ops']), 1
     if old:
         ratio = 1.1 * repetitions(window) / repetitions(old)
     added = added_passes(counted, history(old['work']['ops']) if old else {}, runner.sources, ratio)
-    def place(cause):
-        work = ', '.join(f"{method} {plural(n, 'time')}" for method, n in added[cause].items())
-        return f'{short(cause)}: {work}'
+    added = {cause: methods for cause, methods in added.items() if (name, cause) not in reported}
+    reported |= {(name, cause) for cause in added}
+    place = lambda cause: passes_of(runner.versions['new'], runner.sources, cause, added[cause], 'in all')
     # Accept one place at a time, so that a new one is still a finding.
     accepted = {}
     for cause in list(added):
-        if excuse := findings.excuse(short(cause)):
+        if excuse := findings.excuse(place(cause)):
             accepted.setdefault(excuse['why'], []).append(place(cause))
             del added[cause]
     for why, places in accepted.items():
         findings.add('note', f'Accepted history passes during "{name}"', *places, why)
     if not added:
         return
-    entries = max(DEFAULT_ENTRIES, runner.sessions[runner.last].entries)  # From a tiny session, the estimate would mean nothing.
-    cost = cost_in_huge_session(added, counted, window['work']['cost'], entries) / repetitions(window)
+    cost = cost_in_huge_session(added, counted, window['work']['cost'], entries_of(runner, index)) / repetitions(window)
     findings.add('fail' if reads_file(added) or cost >= NOTICEABLE_MS else 'warn', f'Goes through the whole session history during "{name}"',
                  'Reads the whole session file' if reads_file(added)
                  else f'In a 4 GB session roughly {about(cost)} {"in total" if window["kind"] == "typing" else "for each action"}',
