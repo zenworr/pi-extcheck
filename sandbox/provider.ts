@@ -32,6 +32,8 @@ export interface Script {
   /** A message waits for the running reply. */
   queued?(message: object): void;
   settled?(aborted: boolean): void;
+  /** Whether the script wants to see events of this type. Copying them takes time. */
+  watching?(type: string): boolean;
   /** What the script is waiting for, to explain a timeout. */
   waiting?(): string[];
   exit?(): void;

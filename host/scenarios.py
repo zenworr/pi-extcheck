@@ -167,7 +167,7 @@ class Runner:
     def __init__(self, sandbox, scenario, target, against, findings):
         self.sandbox, self.scenario, self.findings = sandbox, scenario, findings
         self.versions = {'new': target, **({'old': against} if against else {})}
-        self.sources, self.known_errors = Sources(target, against), []
+        self.sources, self.known_errors = Sources(target, against), [[] for _ in scenario.sizes]  # By size
         self.last, self.kinds, self.pressed = len(scenario.sizes) - 1, None, set()  # pressed: measurements with keys
         self.place = sandbox.work / 'scenarios' / scenario.name
         self.caches = [self.place / f'cache-{i}' for i in range(len(scenario.sizes))]
@@ -228,9 +228,10 @@ class Runner:
         result = self.run(index, [self.versions[side]], **options)
         # Errors first. They often explain why the scenario got stuck.
         if side == 'old':
-            self.known_errors += result['errors']
-        for error in new_errors(self.sources, result['errors'], self.known_errors) if side == 'new' else ():
-            self.known_errors.append(error)
+            self.known_errors[index] += result['errors']
+        for error in new_errors(self.sources, result['errors'], self.known_errors[index]) if side == 'new' else ():
+            for known in self.known_errors:  # Report it once.
+                known.append(error)
             self.findings.add('fail', 'Threw an error', error)
         stop_if(trouble(result, f'the scenario at size {self.scenario.sizes[index]:,}', 'the old version' if side == 'old' else None))
         self.require_same_measurements(result['windows'])
@@ -271,7 +272,8 @@ def count_work(runner):
     for name, window in counted[-1]['windows'].items() if runner.last else ():
         if window['kind'] != 'value':
             judge_reads(runner, name, window, counted[0]['windows'][name], old[-1] and old[-1]['windows'][name])
-    frames, before = max((run['after']['frames'], reference['after']['frames'] if reference else 0) for run, reference in zip(counted, old))
+    pairs = [(run['after']['frames'], reference['after']['frames'] if reference else 0) for run, reference in zip(counted, old)]
+    frames, before = max(pairs, key=lambda pair: pair[0] - pair[1])
     if frames > 3 + before:
         runner.findings.add('warn', 'Keeps redrawing the screen after the scenario', f'{frames} redraws in half a second')
 
@@ -303,38 +305,41 @@ def total(rows):
 
 
 def judge_history(runner, counted, old):
-    """Each place counts once, at the size where it costs most."""
+    """Only the size where a part of the scenario costs most is reported. Costs of different sizes don't add up."""
     parts = {}
-    def add(name, found):
-        worst = parts.setdefault(name, {})
-        for passes in found:
-            if passes.cause not in worst or passes.cost > worst[passes.cause].cost:
-                worst[passes.cause] = passes
     for index, (run, reference) in enumerate(zip(counted, old)):
         for name, window in run['windows'].items():
             if window['kind'] != 'value':
                 before = reference and reference['windows'][name]
                 ratio = 1.1 * repetitions(window) / repetitions(before) if before else 1
-                add(name, passes_in(runner, index, window['work'], before and before['work'], ratio, repetitions(window)))
-        add(None, passes_in(runner, index, total(run['outside']), reference and total(reference['outside']), 1.1 if reference else 1))
-    kinds = {name: window['kind'] for name, window in counted[-1]['windows'].items()}
-    for name, found in parts.items():
-        report_history(runner, f'during "{name}"' if name else 'in the rest of the scenario', kinds.get(name), found.values())
+                parts.setdefault((name, window['kind']), []).append(list(passes_in(runner, index, window['work'], before and before['work'], ratio, repetitions(window))))
+        parts.setdefault((None, None), []).append(list(passes_in(runner, index, total(run['outside']), reference and total(reference['outside']),
+                                                                 1.1 if reference else 1)))
+    for (name, kind), sizes in parts.items():
+        report_history(runner, f'during "{name}"' if name else 'in the rest of the scenario', kind, sizes)
 
 
-def report_history(runner, where, kind, found):
-    findings, accepted, bad = runner.findings, {}, []
+def report_history(runner, where, kind, sizes):
+    findings, accepted = runner.findings, {}
     place = lambda passes: passes_of(runner.versions['new'], runner.sources, passes.cause, passes.methods, 'in all')
     # Accept one place at a time, so that a new one is still a finding.
-    for passes in found:
-        excuse = findings.excuse(place(passes))
-        accepted.setdefault(excuse['why'], []).append(place(passes)) if excuse else bad.append(passes)
+    for found in sizes:
+        for passes in found[:]:
+            if excuse := findings.excuse(place(passes)):
+                accepted.setdefault(excuse['why'], {})[passes.cause] = place(passes)
+                found.remove(passes)
     for why, places in accepted.items():
-        findings.add('note', f'Accepted history passes {where}', *places, why)
-    # Beside the measurements, reading it once can be fine, for example to open something. Then only what Pi does for a listener is a problem.
-    groups = [bad] if kind else [[passes] for passes in bad]
+        findings.add('note', f'Accepted history passes {where}', *places.values(), why)
+    if kind:
+        groups = [max(sizes, key=lambda found: sum(passes.cost for passes in found))]
+    else:  # Beside the measurements, each place counts alone, because they may have nothing to do with each other.
+        worst = {}
+        for passes in (p for found in sizes for p in found):
+            worst[passes.cause] = max(passes, worst.get(passes.cause, passes), key=lambda p: p.cost)
+        groups = [[passes] for passes in worst.values()]
     for group in filter(None, groups):
         cost = sum(passes.cost for passes in group)
+        # Reading the history once can be fine there, for example to open something. Then only what Pi does for a listener is a problem.
         serious = cost >= NOTICEABLE_MS and (kind or group[0].cause.startswith('gate:'))
         each = 'each time' if not kind else 'in total' if kind == 'typing' else 'for each action'
         findings.add('fail' if serious else 'warn', f'Goes through the whole session history {where}',

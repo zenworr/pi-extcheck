@@ -17,6 +17,7 @@ export function trackPrompts(host: Host, enter: (text: string) => Promise<unknow
   const answering = new Set<Submission>(); // Whose messages the current run has got
   let uninvited = false; // Whether the current run got a message of its own from an extension or a key
   let reply: Outcome | undefined; // The last one of the current run
+  let prompting = 0; // How many prompts the scenario is waiting for
   let unclaimed: Outcome[] = [], arrived = () => {}; // Of runs that belong to no prompt
 
   /** Waits until neither a prompt, a command nor the agent is at work. */
@@ -46,6 +47,7 @@ export function trackPrompts(host: Host, enter: (text: string) => Promise<unknow
       entry.taken.promise.catch(() => {}); // The first error counts.
       taking.push(entry);
       let timer: any;
+      prompting++;
       try {
         await enter(text);
         timer = setTimeout(() => entry.taken.reject(Error(`Pi did not take the prompt ${name}. Something else may have the keyboard`)), TAKEN_WITHIN_MS);
@@ -55,6 +57,7 @@ export function trackPrompts(host: Host, enter: (text: string) => Promise<unknow
         await idle();
       } finally {
         clearTimeout(timer);
+        prompting--;
         submission.open = false;
         for (const list of [taking, entered] as unknown[][]) {
           const at = list.findIndex(item => item === entry || item === submission);
@@ -64,14 +67,15 @@ export function trackPrompts(host: Host, enter: (text: string) => Promise<unknow
       require(name, submission.outcomes, ends ? [ends] : /^[/!]/.test(text) ? ["well", "unanswered"] : ["well"]);
     },
     async settle({ ends = "well", within }: { ends?: Ending; within?: number } = {}) {
-      await idle();
+      const quiet = async () => { if (!prompting) await idle(); }; // A prompt can be waiting for what comes after this.
+      await quiet();
       // Without a reply there is nothing to wait for, unless the scenario says how long to look.
       const seconds = within ?? (ends === "unanswered" ? 0 : 30);
       if (!unclaimed.length && seconds) {
         let timer: any;
         await new Promise<void>(resolve => { arrived = resolve; timer = setTimeout(resolve, seconds * 1000); });
         clearTimeout(timer);
-        await idle();
+        await quiet();
       }
       require("a reply that no prompt asked for", unclaimed.splice(0), [ends]);
     },
@@ -91,7 +95,7 @@ export function trackPrompts(host: Host, enter: (text: string) => Promise<unknow
     },
     queued(message: object) { queued.set(message, cause.getStore()); },
     handled({ type }: any, message?: { sent: object; kept: any }) {
-      if (type === "agent_start") joins(cause.getStore());
+      if (type === "agent_start") { if (cause.getStore()?.open) joins(cause.getStore()); else uninvited = true; }
       if (!message) return;
       const { sent, kept } = message;
       if (queued.has(sent)) { if (queued.get(sent)?.open) joins(queued.get(sent)); else uninvited = true; }

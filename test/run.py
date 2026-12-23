@@ -409,6 +409,15 @@ def misuse(d, check):
          more='accept: [{ finding: "listens for turn_end", why: "test" }],')
     flow('', 'await t.press("alt+j", { shows: /LOADING/ }); await t.sees(/FINISHED/);', code=0,
          extension=frames.replace('BODY', 'const f = (s: string) => `\\x1b[?2026h\\x1b[3;1H${s}\\x1b[?2026l`; w(f("LOADING ") + f("FINISHED"));'))
+    for step in 'await t.delta("s", "x");', 'await t.finish("s");':
+        flow(r'Add { clock: \"step\" }', 'await t.measure("m", 1, async () => { await t.press("alt+j", { shows: /Starting/ }); ' + step + ' }, { warmup: 0 });',
+             model='(_, t) => t.stream("s")', extension=late)
+    flow(r'ended \"well\"', 'await t.press("alt+j"); await t.delta("s", "x"); const q = t.event("queue_update"); const p = t.prompt("correction"); await q; await t.finish("s"); await p; await t.settle({ ends: "unanswered" }); t.check(true, "");',
+         model=first, extension=late)
+    flow('', 'const c = t.event("context"); await t.prompt("PRIVATE"); t.check(JSON.stringify((await c).messages).includes("PRIVATE"), "before the change");', code=0,
+         extension='pi.on("context", ({ messages }: any) => { messages.at(-1).content[0].text = "REDACTED"; });')
+    flow('', 'const p = t.prompt("hi"); await t.delta("s", "x"); await t.press("alt+k", { shows: /DETAILS/ }); await t.settle({ ends: "unanswered", within: 0.25 }); await t.finish("s"); await p;', code=0,
+         model='(_, t) => t.stream("s")', extension='pi.registerShortcut("alt+k", { handler: (ctx: any) => ctx.ui.setWidget("w", ["DETAILS"]) });')
     redact = 'pi.registerCommand("redact", { handler: async (_: string, ctx: any) => { const fs = await import("node:fs"), f = ctx.sessionManager.getSessionFile(), text = fs.readFileSync(f, "utf8");' \
              ' ctx.ui.notify("found " + text.includes("sample 0")); fs.writeFileSync(f, text.replace("sample 0", "redacted")); } });'
     flow('', 'await t.prompt("/redact"); await t.sees(/found true/); t.value("x", 1);', code=0, extension=redact)

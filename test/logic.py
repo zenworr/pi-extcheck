@@ -213,7 +213,7 @@ class FakeRunner(Runner):
 
     def __init__(self, answer, old=False, accept=(), trusted=True):
         self.scenario = Scenario('s', None, 'items', [1, 2], 0, {}, accept, None, [{}, {}], {}, False)
-        self.report, self.answer, self.last, self.kinds, self.known_errors = Report(), answer, 1, None, []
+        self.report, self.answer, self.last, self.kinds, self.known_errors = Report(), answer, 1, None, [[], []]
         self.pressed = set()
         self.findings = Findings(self.report, self.scenario, trusted)
         self.versions = {'new': target(), **({'old': target('old')} if old else {})}
@@ -254,6 +254,15 @@ class ScenarioRules(unittest.TestCase):
         self.assertEqual(self.count(moved, old=True), ['fail'], 'each size has its own reference')
         cheaper = lambda side, index, _: played({'getBranch': {place: (100, 1)[index]}}, {place: (3000, 20)[index]})
         self.assertEqual(self.count(cheaper), ['fail'], 'the worse size decides')
+
+        layouts = lambda side, index, _: played({'getBranch': {f'/x/new/a.ts:{index}': 10}}, {f'/x/new/a.ts:{index}': 600})
+        self.assertEqual(self.count(layouts), ['warn'], '60 ms at either size are not 120 ms')
+
+    def test_each_size_has_its_own_reference(self):
+        old_small = lambda **fields: lambda side, index, _: played(**(fields if side == 'new' or index == 0 else {}))
+        self.assertEqual(self.count(old_small(errors=['oops']), old=True), ['fail'], 'an error that is new at the large size')
+        frames = lambda side, index, _: played(after=dict(frames=16 if index else 5 if side == 'new' else 0))
+        self.assertEqual(self.count(frames, old=True), ['warn'], 'new redraws at the small size')
 
     def test_history_beside_measurements(self):
         def row(cause, ms, method='getBranch'):

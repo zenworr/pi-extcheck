@@ -184,7 +184,7 @@ async function start() {
       const { slice } = list; // Pi dispatches this copy. The counters may have changed it.
       return Object.defineProperty(list, "slice", { configurable: true, value: () => slice.call(list).map((handler: any) => (event: any, ...rest: any[]) => {
         const got = firsts.get(extension);
-        if (got) got[type] ??= { ...event, ...event.messages && { messages: [...event.messages] } };
+        if (got && script.watching?.(type)) got[type] ??= { ...event, ...event.messages && { messages: structuredClone(event.messages) } }; // The handler can change them.
         return handler(event, ...rest);
       }) });
     };

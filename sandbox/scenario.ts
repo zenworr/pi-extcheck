@@ -10,7 +10,7 @@ import type { Envelope, Reply, Scenario, Screen, Tools } from "./types.d.ts";
 const WARM_UP = 3, FRAME_MS = 20;
 const PROPERTIES = new Set(["grows", "sizes", "session", "files", "pi", "limits", "accept", "timeout", "slow", "model", "starting", "run", "exit"]);
 /** Once these return, something is known to have happened. */
-const PROOF = new Set(["sees", "gone", "output", "event", "cancelled"]), WAITS = new Set([...PROOF, "prompt", "settle", "arrived"]);
+const PROOF = new Set(["sees", "gone", "output", "event", "cancelled"]), WAITS = new Set([...PROOF, "prompt", "settle", "arrived", "delta", "finish"]);
 const REPLIES = ["text", "thinking", "name", "stream", "error"];
 
 export async function loadScenario(file: string): Promise<Scenario> {
@@ -123,7 +123,9 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
   }
 
   const waiters = new Set<(event: any, session: string, kind: string) => void>();
+  const watchedFor = new Set<string>(); // Every type that was ever waited for
   function event(type: string, { match = () => true, from, within = 30 }: Parameters<Tools["event"]>[1] = {}) {
+    watchedFor.add(type);
     return new Promise<any>((resolve, reject) => {
       const end = () => { clearTimeout(timer); waiters.delete(look); };
       const look = (event: any, session: string, kind: string) => {
@@ -342,6 +344,7 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
     asked: prompts.asked,
     queued: prompts.queued,
     settled: prompts.settled,
+    watching: type => watchedFor.has(type),
     waiting: () => [...new Set(unfinished.values())],
     exit() {
       try {
