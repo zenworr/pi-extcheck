@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Fast tests of the rules, with made-up results. Nothing here starts Pi."""
 import copy, sys, tempfile, unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from host import check, verdicts
@@ -11,8 +14,9 @@ from host.bench import compare
 from host.findings import Report, Sources, Stop, new_errors, trouble
 from host.runner import Runner, Session
 from host.scenario_rules import Findings, count_work, prove
-from host.scenarios import Scenario, mistakes
+from host.scenarios import Scenario, mistakes, play
 from host.sessions import rewind, session_file, small_entries
+from host.show import show_coverage
 from host.target import CheckFailed, Target, imported
 
 ROW = dict(ops={}, programs={}, cost={}, network={}, handlers={}, frames=0, active=0, freeze=0, requests=1, subagents=[], answer='',
@@ -46,6 +50,13 @@ def passes(place, n=1, method='getBranch', cost=1.0):
 class StandardRules(unittest.TestCase):
     def test_nothing_changed(self):
         self.assertEqual(findings(result()), [])
+
+    def test_coverage_is_only_for_the_standard_check(self):
+        run = dict(result(), inventory=dict(commands=['jobs'], tools=['agent_run']))
+        with redirect_stdout(StringIO()) as output:
+            show_coverage(check.coverage(run, None))
+        self.assertIn('Tested by the standard check: startup', output.getvalue())
+        self.assertIn('Not tested by the standard check: commands: /jobs; tools: agent_run', output.getvalue())
 
     def test_history_passes(self):
         found = lambda cost, **options: findings(result({'reply': passes('/x/new/a.ts:3', cost=cost, **options)}))
@@ -193,6 +204,15 @@ class ScenarioVerdicts(unittest.TestCase):
         m.add('new', 0, dict(samples=[1, 1, 1], scrolls=[90, 95]))
         self.assertEqual(m.typical('new', 0), [92.5])
 
+    def test_reserved_files(self):
+        def errors(name):
+            return mistakes(dict(sizes=[1], files=[{name: ''}]))
+        self.assertEqual(errors('agent/settings.json'), ['Use pi.settings instead of agent/settings.json'])
+        archive, = errors('agent/sessions/other/notes.jsonl')
+        self.assertIn('Use session', archive)
+        self.assertIn('${t.home}/agent/sessions/', archive)
+        self.assertEqual(errors('agent/sessions-backup/notes.jsonl'), [])
+
     def test_mistakes_in_a_scenario(self):
         good = dict(sizes=[1, 2], grows='items', files=[{'project/a': '', 'agent/b': ''}, {}], limits=dict(x=dict(growthMs=1, why='.')), accept=[dict(finding='a', why='.')])
         self.assertEqual(mistakes(good), [])
@@ -254,6 +274,23 @@ class ScenarioRules(unittest.TestCase):
                 return played({'getBranch': {'footer': 20}}, {'footer': 2000}, errors=['oops'], after=dict(frames=8))
             return played()
         self.assertEqual(self.count(footer, old=True), ['fail', 'fail', 'warn'])
+
+    def test_passing_peak_is_explained_after_the_extra_rounds(self):
+        blocks = iter([1347, 100, 100, 100, 100, 100])
+        def answer(side, index, options):
+            run = played()
+            if not options.get('count'):
+                run['windows']['x']['work']['freeze'] = next(blocks) if side == 'new' and index == 1 else 2000
+            return run
+        runner = FakeRunner(answer, old=True)
+        runner.scenario.limits['x'] = dict(worstMs=1000, why='one second')
+        with patch('host.scenarios.Runner', return_value=runner), redirect_stderr(StringIO()):
+            details = play(None, runner.scenario, target(), target('old'), runner.report, 3, False, True)
+        self.assertEqual(details['rounds'], 6)
+        self.assertEqual(details['measured']['x']['runs'][1]['worst'], 1347)
+        self.assertEqual(runner.report.exit_code(), 0)
+        self.assertEqual(runner.levels(), ['note'])
+        self.assertIn('1 of 6 rounds exceeded 1,000 ms', runner.report.items[0]['title'])
 
     def test_history_beside_measurements(self):
         def row(cause, ms, method='getBranch'):

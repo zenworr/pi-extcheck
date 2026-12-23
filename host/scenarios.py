@@ -95,8 +95,11 @@ def mistakes(about):
         place, *rest = Path(name).parts or ['']
         if place not in ('project', 'agent') or not rest or '..' in rest:
             wrong.append(f'The name of the file {name} must start with project/ or agent/')
-        if place == 'agent' and rest[:1] in (['settings.json'], ['sessions']):
-            wrong.append(f'Use pi.settings or session instead of {name}')
+        if place == 'agent' and rest[:1] == ['settings.json']:
+            wrong.append(f'Use pi.settings instead of {name}')
+        if place == 'agent' and rest[:1] == ['sessions']:
+            wrong.append(f'files() cannot set {name}. Use session for the session Pi opens. '
+                         "For another project's archive, write under ${t.home}/agent/sessions/ in run().")
     known = {'why', *(key for keys in verdicts.LIMITS.values() for key in keys)}
     for name, limit in limits.items():
         if not isinstance(limit, dict) or not limit.get('why'):
@@ -131,6 +134,8 @@ def play(sandbox, scenario, target, against, report, rounds, proving, trusted):
         for v in found:
             if v.level != 'ok':
                 findings.add(v.level, v.title, v.detail)
+            elif v.note:
+                findings.add('note', v.note)
         findings.report_unused()
         if proving and all(v.level == 'ok' for v in found):
             log('breaking it on purpose')

@@ -55,7 +55,7 @@ def show_scenario(name, played, against):
 
 
 def show_coverage(details):
-    print('\nTested: ' + ', '.join(details['tested']))
+    print('\nTested by the standard check: ' + ', '.join(details['tested']))
     untested = [('commands', [f'/{c}' for c in details['commands']]), ('tools', details['tools']), ('events that never happened', details['events'])]
     if any(names for _, names in untested):
-        print('Not tested: ' + '; '.join(f'{kind}: {", ".join(names)}' for kind, names in untested if names))
+        print('Not tested by the standard check: ' + '; '.join(f'{kind}: {", ".join(names)}' for kind, names in untested if names))

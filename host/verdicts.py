@@ -32,6 +32,7 @@ class Verdict:
     level: str  # ok, fail or unclear
     title: str
     detail: str
+    note: str = ''  # Explain a passing result when the displayed peak is over budget.
 
 
 def over(values, budget):
@@ -61,8 +62,12 @@ def judge(name, measured, sizes, limit):
         exceeded = over(values, budget)
         level = {True: 'fail', False: 'ok', None: 'unclear'}[exceeded]
         reason = f" ({limit['why']})" if rule in limit else ''
+        note = ''
+        if rule == 'worstMs' and level == 'ok' and max(values) > budget:
+            above = sum(v > budget for v in values)
+            note = f'"{name}" passed worstMs at size {sizes[last]:,}: {above} of {len(values)} rounds exceeded {budget:,g} ms'
         found.append(Verdict(rule, level, f'"{name}" {title}' if exceeded is not None else f'"{name}" varied too much to judge',
-                             f'{detail}; the limit is {budget:,g}{unit}{reason}'))
+                             f'{detail}; the limit is {budget:,g}{unit}{reason}', note))
 
     meant = LIMITS['value' if is_value else 'other']
     for key in sorted(set(limit) - {'why', *meant}):

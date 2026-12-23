@@ -88,10 +88,11 @@ export default {
 
 `model` plays the model for every session, including subagents. `run` is the user. [`sandbox/types.d.ts`](sandbox/types.d.ts) describes everything. For editor support, map `pi-extcheck` to that file under `paths` in `tsconfig.json`. Nothing has to be installed.
 
-- **Two sizes show what gets slower.** Every round runs both. By default one action may take 16 ms longer at the large size, and nothing may block Pi for over 500 ms. With one size, set absolute limits. Limits need a reason.
+- **Two sizes show what gets slower.** Every round runs both. By default one action may take 16 ms longer at the large size. With one size, set absolute limits. Limits need a reason.
+- **`worstMs` checks for repeated freezes.** It compares each round's longest block at the large (or only) size with a budget of 500 ms by default. At least five sixths of the rounds must agree, and the median must be clear of the limit after accounting for noise. The table shows the single longest block. A peak of 1,347 ms can pass a 1,000 ms budget if only one of six rounds went over and the rest were consistently below it.
 - **The terminal driver times key presses outside Pi**, so a frozen Pi can't stop its clock. Counting and timing are separate runs.
 - **Sending input alone isn’t a test.** Check an outcome with `t.check`, `t.sees`, `t.gone`, `t.output`, `t.press` with `shows` or `gone`, an explicit prompt ending, or `t.settle`. A measurement also counts. A failed tool call, a reply that ends in an error, a missing screen, a failed `t.check`, an operation still pending when `run` returns or a limit without a measurement makes the result inconclusive. A crash or hang is a problem.
-- **`--prove` breaks things on purpose.** It removes the extension, swallows the measured keys and slows down redraws. If the scenario doesn't notice, it measures something else. Run it when you write or change one.
+- **`--prove` breaks things on purpose.** It removes the whole target package, not individual features. It also swallows measured keys and slows down redraws where applicable. If the scenario doesn't notice, it measures something else. To check a specific fix, run the same scenario on a version with the bug and on the fixed version. Use `--scenarios DIR` if the old version doesn't have the scenario.
 - **The general checks also apply**: passes over the history, errors, and redraws that go on afterwards. `accept` can excuse a known cost with a reason. It stays in the report, and `npm:` packages can't excuse themselves.
 
 ### What a scenario can do
@@ -110,6 +111,7 @@ export default {
 
 Some things need no function of their own:
 
+- **Settings and sessions**: `files()` reserves `agent/settings.json` and all of `agent/sessions/`. Use `pi.settings` for settings and `session` for the session Pi opens. To create another project's archive, write under `${t.home}/agent/sessions/` in `run`. If Pi needs to see it at startup, use `run: [seed, checkAfterRestart]`.
 - **Programs** such as `git`, `gh` or `xclip`: put a script that starts with `#!` in `files` and its directory in `env: { PATH: "$PROJECT/bin" }`. The real `git` works too.
 - **Web services**: there is no network. Replace `fetch` in a small extension of your own, listed under `pi.extensions`, or serve a Unix socket.
 - **Synchronization**: wait for visible changes with `t.sees` or `t.gone`. To pause a model request, use `await t.until("ready")` in `model`, then `await t.arrived("ready")` and `t.signal("ready")` in `run`.
@@ -120,7 +122,7 @@ Extensions from outside the package need `--with PATH` on the command line, so t
 
 Each size is checked against the same size of the old version for history passes, idle redraws and errors. The report shows the worst additional history cost, not the sum across sizes. Between runs the project and sessions up to 50 MB are restored. Larger sessions must be append-only: the checker removes appends instead of copying gigabytes every round.
 
-Tips: grow the content through real tool calls. Let every sample do the same work, for example with a reply you continue yourself (`t.stream`, `t.delta`) instead of one that streams on its own. Mark heavy scenarios `slow`, so that they only run when named. Check that a scenario fails on the version before a fix you know.
+Tips: grow the content through real tool calls. Let every sample do the same work, for example with a reply you continue yourself (`t.stream`, `t.delta`) instead of one that streams on its own. Mark heavy scenarios `slow`, so that they only run when named.
 
 ## Benchmarks
 

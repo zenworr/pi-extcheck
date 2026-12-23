@@ -39,7 +39,8 @@ export interface Limit {
   growthMs?: number;
   /** How long one action may typically take at the large size. */
   ms?: number;
-  /** The longest time Pi may be blocked at the large size. Default: 500. */
+  /** Budget in ms for each round's longest block at the large (or only) size. Judged across rounds, not a hard cap
+   * on the maximum shown in the report. Default: 500. */
   worstMs?: number;
   /** The largest number allowed for a measurement made with t.value. */
   max?: number;
@@ -56,7 +57,8 @@ export interface Scenario {
    * prepare the project, for example with git. Sessions over 50 MB must be append-only. */
   session?: number | "big" | "huge" | string;
   /** Files to create before Pi starts. Names start with project/, where Pi works, or agent/, its configuration directory.
-   * Those that start with #! can be run. */
+   * agent/settings.json and agent/sessions/ are reserved. Use pi.settings for settings and session for the session Pi opens.
+   * For another project's archive, write under ${t.home}/agent/sessions/ in run(). Contents starting with #! can be run. */
   files?(size: number): Record<string, string>;
   pi?: {
     settings?: object;
