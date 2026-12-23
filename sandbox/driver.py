@@ -394,6 +394,7 @@ class Stage:
 
     def __init__(self, t, spec):
         self.t, self.timeout, self.typing, self.shown = t, spec['timeout'], None, set()
+        self.unarmed = not spec['extensions']  # --prove: one failure is all it has to show.
         self.freeze = 60 if spec['nodeArgs'] else 5  # A huge session can block Pi for long.
         self.patience = 3 if spec['swallowKeys'] or not spec['extensions'] else min(30, self.timeout)
 
@@ -411,6 +412,8 @@ class Stage:
             elif not self.typing and now() > heartbeat:  # Typing notices a freeze itself.
                 require_life(t, 'It was busy with the scenario', self.freeze)
                 heartbeat = now() + 1
+                if self.unarmed and t.logged()[1]:
+                    raise Failed('the scenario failed without the extension, as it should')
             elif now() > end:
                 raise Failed(f'the scenario did not finish within {self.timeout} seconds')
             else:
