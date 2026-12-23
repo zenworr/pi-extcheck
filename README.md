@@ -68,7 +68,7 @@ export default {
 } satisfies Scenario;
 ```
 
-`model` scripts every session, including subagents. `run` presses keys and measures. [`lib/types.d.ts`](lib/types.d.ts) describes everything. For editor support, map `pi-extcheck` to that file under `paths` in `tsconfig.json`. Nothing has to be installed.
+`model` scripts every session, including subagents. `run` presses keys and measures. [`sandbox/types.d.ts`](sandbox/types.d.ts) describes everything. For editor support, map `pi-extcheck` to that file under `paths` in `tsconfig.json`. Nothing has to be installed.
 
 - **Two sizes show what gets slower.** Every round runs both. By default one action may take 16 ms longer at the large size, and nothing may block Pi for over 500 ms. With one size, set absolute limits. Limits need a reason.
 - **Keys and the clock are outside Pi**, so a frozen Pi can't stop the clock. Counting and timing are separate runs.
@@ -94,6 +94,10 @@ The extension runs without network access, in its own process and mount namespac
 
 ## Requirements
 
-Linux with unprivileged user namespaces, Python 3.11 or newer and Pi 1.11. It counts by patching Pi's internals. If one is missing after a Pi update, it stops with an error. It can't notice a new expensive path in Pi, so review `HISTORY` in `pi-extcheck` and `lib/probe.ts` for each new minor version.
+Linux with unprivileged user namespaces, Python 3.11 or newer and Pi 1.11. It counts by patching Pi's internals. If one is missing after a Pi update, it stops with an error. It can't notice a new expensive path in Pi, so review `HISTORY` in `host/findings.py` and `sandbox/counters.ts` for each new minor version.
 
-`test/run.py` runs it on 42 small extensions with a known result, on a few package layouts, and on scenarios that are broken in different ways. It takes about twenty minutes.
+## Development
+
+`pi-extcheck` reads the arguments. `host/` runs outside the sandbox: it plans the runs and judges the results. `sandbox/` runs inside: `driver.py` owns the terminal and the clock, and `probe.ts` is loaded into Pi. They exchange `spec.json` and `result.json`, described in [`host/sandbox.py`](host/sandbox.py). A new rule of the standard check is one function in [`host/check.py`](host/check.py).
+
+`test/logic.py` tests the rules with made-up results, in under a second. `test/run.py` runs the checker on 42 small extensions with a known result, on a few package layouts, and on scenarios that are broken in different ways. It takes about twenty minutes.

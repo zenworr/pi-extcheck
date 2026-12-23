@@ -1,0 +1,96 @@
+"""Judges the times a scenario measured. Pure calculations."""
+import statistics
+from dataclasses import dataclass, field
+
+GROWTH_MS, BLOCKED_MS = 16, 500  # One frame, and a pause everybody notices
+LIMITS = {'value': ('max',), 'other': ('growthMs', 'ms', 'worstMs')}
+
+
+@dataclass
+class Measurement:
+    """One thing a scenario measured, in all rounds."""
+    kind: str  # key: timed key presses. typing. step: anything else. value: a number of the scenario
+    runs: dict = field(default_factory=dict)  # {(side, size index): [(typical, worst) of each round]}
+
+    def add(self, side, index, window):
+        typical = max(statistics.median(times) for times in (window['samples'], window.get('scrolls')) if times)
+        worst = max([window.get('work', {}).get('freeze', 0), *window.get('longest', [])])
+        self.runs.setdefault((side, index), []).append((typical, worst))
+
+    def typical(self, side, index):
+        return [typical for typical, _ in self.runs[side, index]]
+
+    def worst(self, side, index):
+        return [worst for _, worst in self.runs[side, index]]
+
+
+@dataclass(frozen=True)
+class Verdict:
+    rule: str
+    level: str  # ok, fail or unclear
+    title: str
+    detail: str
+
+
+def over(values, budget):
+    """Whether values stay over (True) or within (False) a budget. None: too noisy to say."""
+    middle = statistics.median(values)
+    noise = statistics.median(abs(a - b) for a, b in zip(values, values[1:])) if len(values) > 1 else 0
+    most = -(-5 * len(values) // 6)
+    if sum(v > budget for v in values) >= most and middle - noise > budget:
+        return True
+    if sum(v <= budget for v in values) >= most and middle + noise <= budget:
+        return False
+    return None
+
+
+def differences(new, old):
+    return [n - o for n, o in zip(new, old)]
+
+
+def judge(name, measured, sizes, limit):
+    """All verdicts on one measurement."""
+    last, is_value = len(sizes) - 1, measured.kind == 'value'
+    unit = '' if is_value else ' ms'
+    typical = measured.typical('new', last)
+    found = []
+
+    def test(rule, values, budget, title, detail):
+        exceeded = over(values, budget)
+        level = {True: 'fail', False: 'ok', None: 'unclear'}[exceeded]
+        reason = f" ({limit['why']})" if rule in limit else ''
+        found.append(Verdict(rule, level, f'"{name}" {title}' if exceeded is not None else f'"{name}" varied too much to judge',
+                             f'{detail}; the limit is {budget:,g}{unit}{reason}'))
+
+    meant = LIMITS['value' if is_value else 'other']
+    for key in sorted(set(limit) - {'why', *meant}):
+        found.append(Verdict(key, 'unclear', f'{key} says nothing about "{name}"', f'It can have {", ".join(meant)}.'))
+    if is_value:
+        if 'max' in limit:
+            test('max', typical, limit['max'], 'is too high', f'{statistics.median(typical):,.0f}')
+    else:
+        if last:
+            growth = differences(typical, measured.typical('new', 0))
+            test('growthMs', growth, limit.get('growthMs', GROWTH_MS), 'gets slower as it grows',
+                 f'{statistics.median(growth):+.1f} ms from size {sizes[0]:,} to {sizes[1]:,}')
+        if 'ms' in limit:
+            test('ms', typical, limit['ms'], 'is too slow', f'{statistics.median(typical):.1f} ms')
+        worst = measured.worst('new', last)
+        test('worstMs', worst, limit.get('worstMs', BLOCKED_MS), 'blocks Pi', f'for up to {max(worst):.0f} ms')
+    if ('old', last) in measured.runs:
+        compared = against_old(name, typical, measured.typical('old', last), unit, sizes[last])
+        if compared.level != 'unclear' or not is_value or 'max' in limit:  # Numbers without a limit may be noisy.
+            found.append(compared)
+    return found
+
+
+def against_old(name, new, old, unit, size):
+    before = statistics.median(old)
+    change, allowed = differences(new, old), max(2, .2 * before)
+    detail = f'{before:,.1f} → {statistics.median(new):,.1f}{unit} at size {size:,}'
+    worse = over(change, allowed)
+    if worse:
+        return Verdict('against', 'fail', f'"{name}" is {"slower" if unit else "higher"} than in the old version', detail)
+    if worse is None and not over([-c for c in change], allowed):
+        return Verdict('against', 'unclear', f'"{name}" varied too much to compare with the old version', detail)
+    return Verdict('against', 'ok', f'"{name}" is no worse than in the old version', detail)

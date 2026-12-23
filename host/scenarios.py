@@ -1,0 +1,330 @@
+"""Plays the scenarios an extension brings, first to count work, then in rounds to measure time."""
+import json, shutil, statistics, sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import verdicts
+from .findings import (NOTICEABLE_MS, Sources, Stop, about, added_passes, cost_in_huge_session, history, new_errors, plural, reads_file,
+                       stop_if, trouble)
+from .sandbox import COMPILED, shortage
+from .sessions import HUGE_ENTRIES, HUGE_HEAP_MIB, SIZES, realistic_session, rewind, small_entries
+from .target import CheckFailed, exposes_home
+
+DEFAULT_ENTRIES = 2000
+
+
+def discover(target, given=None):
+    """The scenarios of an extension: extcheck/NAME.ts beside its package.json. A link must not decide what the sandbox shows."""
+    if given:
+        place = Path(given).expanduser().resolve()
+        if not place.is_dir():
+            raise CheckFailed(f'{place} is not a directory')
+        if exposes_home(place) or (place / 'auth.json').exists():
+            raise CheckFailed(f'{place} would show the sandbox too much. Put the scenarios in their own directory.')
+    else:
+        place = next((r / 'extcheck' for r in target.roots if (r / 'extcheck').is_dir() and not (r / 'extcheck').is_symlink()), None)
+    return {p.stem: p for p in sorted(place.glob('*.ts')) if not p.name.endswith('.d.ts') and not p.is_symlink()} if place else {}
+
+
+@dataclass(frozen=True)
+class Scenario:
+    name: str
+    file: Path
+    grows: str
+    sizes: list
+    session: int | str
+    limits: dict
+    accept: list
+    heap: int | None
+    options: dict  # For the sandbox
+    slow: bool
+
+
+def read(sandbox, name, file):
+    """Loads a scenario in the sandbox and checks what it says about itself."""
+    session = sandbox.work / 'scenarios' / name / 'describe/session.jsonl'
+    small_entries(session, 200)
+    result = sandbox.run('describe', session, scenario=str(file))
+    about = result['description']
+    if not about:
+        raise Stop('unclear', 'The scenario did not load', result['failed'])
+    if wrong := mistakes(about):
+        raise Stop('unclear', 'The scenario is not valid', *wrong)
+    pi, kind = about.get('pi', {}), about.get('session', DEFAULT_ENTRIES)
+    return Scenario(name, file, about['grows'], about['sizes'], kind, about.get('limits', {}), about.get('accept', []),
+                    pi.get('heapMiB') or (HUGE_HEAP_MIB if kind == 'huge' else None),
+                    dict(scenario=str(file), timeout=about.get('timeout', 120), settings=pi.get('settings', {}), builtin=pi.get('extensions', [])),
+                    about.get('slow', False))
+
+
+def mistakes(about):
+    sizes, limits, wrong = about['sizes'], about.get('limits', {}), []
+    if not all(isinstance(s, (int, float)) for s in sizes) or not (len(sizes) == 1 or len(sizes) == 2 and sizes[0] < sizes[1]):
+        wrong.append('sizes needs one number, or a small and a large one')
+    known = {'why', *(key for keys in verdicts.LIMITS.values() for key in keys)}
+    for name, limit in limits.items():
+        if not isinstance(limit, dict) or not limit.get('why'):
+            wrong.append(f'The limit for {name} needs a reason (why)')
+            continue
+        if unknown := set(limit) - known:
+            wrong.append(f'The limit for {name} has an unknown {min(unknown)}')
+        if 'growthMs' in limit and len(sizes) == 1:
+            wrong.append(f'The limit for {name} has growthMs, which needs two sizes')
+    if any(not isinstance(a, dict) or not a.get('why') or not a.get('finding') for a in about.get('accept', [])):
+        wrong.append('accept needs a finding and a reason (why)')
+    return wrong
+
+
+class Findings:
+    """Adds a scenario's findings to the report. Its author can accept known costs. They stay visible."""
+
+    def __init__(self, report, scenario, trusted):
+        self.report, self.name = report, scenario.name
+        self.accept, self.used = scenario.accept if trusted else [], set()
+
+    def add(self, level, title, *details):
+        if level == 'warn' and (excuse := self.excuse(title)):
+            level, details = 'note', (*details, f"Accepted by the scenario: {excuse['why']}")
+        self.report.add(level, f'{self.name}: {title}', *details)
+
+    def excuse(self, text):
+        found = next((a for a in self.accept if a['finding'] in text), None)
+        if found:
+            self.used.add(found['finding'])
+        return found
+
+    def report_unused(self):
+        for a in self.accept:
+            if a['finding'] not in self.used:
+                self.add('note', f"Nothing to accept any more: {a['finding']}")
+
+
+@dataclass(frozen=True)
+class Session:
+    """A saved session as it was created. Runs add to the file, and the extension can write to it."""
+    file: Path
+    length: int
+    entries: int
+
+    @staticmethod
+    def of(file):
+        with open(file, 'rb') as f:
+            project = json.loads(f.readline()).get('cwd')
+        if project != str(file.parent):
+            raise Stop('unclear', 'The scenario is not valid', 'The session script must record the directory of the session as its cwd')
+        length = file.stat().st_size
+        return Session(file, length, HUGE_ENTRIES if length > 50_000_000 else file.read_bytes().count(b'\n'))
+
+
+class Runner:
+    """Runs one scenario as often as needed, always from the same state."""
+
+    def __init__(self, sandbox, scenario, target, against, findings):
+        self.sandbox, self.scenario, self.findings = sandbox, scenario, findings
+        self.versions = {'new': target, **({'old': against} if against else {})}
+        self.sources, self.known_errors = Sources(target, against), []
+        self.last, self.kinds = len(scenario.sizes) - 1, None
+        self.place = sandbox.work / 'scenarios' / scenario.name
+        self.caches = [self.place / f'cache-{i}' for i in range(len(scenario.sizes))]
+        for cache in self.caches:
+            sandbox.create_cache(cache)
+        self.sessions = [self.create_session(i, size) for i, size in enumerate(scenario.sizes)]
+
+    def create_session(self, index, size):
+        file, kind = self.place / f'session-{index}/project/session.jsonl', self.scenario.session
+        if isinstance(kind, int):
+            small_entries(file, kind)
+        elif kind in SIZES:
+            realistic_session(file, kind, self.sandbox.pi)
+        else:
+            script = self.scenario.file.parent / kind
+            if not script.is_file():
+                raise Stop('unclear', 'The scenario is not valid', f'There is no session script {kind}')
+            file.parent.mkdir(parents=True)
+            if failed := self.sandbox.run('session', file, scenario=str(self.scenario.file), script=str(script), size=size)['failed']:
+                raise Stop('unclear', 'The session could not be created', failed)
+        return Session.of(file)
+
+    def clean(self, index):
+        """Forgets what the last run left behind. Only compiled code stays."""
+        session, file = self.sessions[index], self.sessions[index].file
+        rewind(file, session.length)
+        for place, keep in ((file.parent, {file.name, 'node_modules', 'fixture.mjs'}), (file.parent.parent, {file.parent.name}),
+                            (self.caches[index], COMPILED)):
+            for item in place.iterdir():
+                if item.name not in keep:
+                    shutil.rmtree(item) if item.is_dir() and not item.is_symlink() else item.unlink()
+
+    def run(self, index, extensions, **options):
+        self.clean(index)
+        return self.sandbox.run('scenario', self.sessions[index].file, extensions, heap=self.scenario.heap, cache=self.caches[index],
+                                size=self.scenario.sizes[index], **self.scenario.options, **options)
+
+    def play(self, side, index, **options):
+        """A run that has to work."""
+        result = self.run(index, [self.versions[side]], **options)
+        stop_if(trouble(result, f'the scenario at size {self.scenario.sizes[index]:,}', 'the old version' if side == 'old' else None))
+        self.require_same_measurements(result['windows'])
+        if side == 'old':
+            self.known_errors += result['errors']
+        for error in new_errors(self.sources, result['errors'], self.known_errors) if side == 'new' else ():
+            self.known_errors.append(error)
+            self.findings.add('fail', 'Threw an error', error)
+        return result
+
+    def require_same_measurements(self, windows):
+        kinds = {name: window['kind'] for name, window in windows.items() if window['samples']}
+        self.kinds = self.kinds or kinds
+        if different := set(self.kinds.items()) ^ set(kinds.items()) or set(windows) - set(kinds):
+            raise Stop('unclear', 'Not every run measured the same things', ', '.join(sorted({d if isinstance(d, str) else d[0] for d in different})))
+
+    def each_size(self, work):
+        """All sizes at once, so that other load on the machine slows all of them. Not if they need much memory."""
+        with ThreadPoolExecutor(1 if self.scenario.heap else 2) as pool:
+            return list(pool.map(work, range(len(self.scenario.sizes))))
+
+    def measure(self, rounds, table, sides=None, **slow):
+        """Adds rounds to a table of measurements. Every other one runs backwards, so that drift cancels out."""
+        for r in range(rounds):
+            for side in list(sides or self.versions)[::-1 if r % 2 else 1]:
+                results = self.each_size(lambda i: self.play(side, i, **(slow if i == self.last else {})))
+                for i, result in enumerate(results):
+                    for name, window in result['windows'].items():
+                        table.setdefault(name, verdicts.Measurement(window['kind'])).add(side, i, window)
+        return table
+
+    def judge(self, table):
+        return [v for name, measured in table.items() for v in verdicts.judge(name, measured, self.scenario.sizes, self.scenario.limits.get(name, {}))]
+
+
+def count_work(runner):
+    """The rules of the standard check that also make sense here."""
+    # First, because its errors are known errors.
+    old = runner.play('old', runner.last, count=True) if 'old' in runner.versions else None
+    counted = runner.each_size(lambda i: runner.play('new', i, count=True))
+    small, large = counted[0], counted[-1]
+    for name, window in large['windows'].items():
+        if window['kind'] != 'value':
+            reference = old and old['windows'][name]
+            judge_history(runner, name, window, reference)
+            if runner.last:
+                judge_reads(runner, name, window, small['windows'][name], reference)
+    frames = min(run['after']['frames'] for run in (large, small))
+    if frames > 2 + (old['after']['frames'] if old else 0):
+        runner.findings.add('warn', 'Keeps redrawing the screen after the scenario', f'{frames} redraws in half a second')
+
+
+def repetitions(window):
+    return 1 if window['kind'] == 'typing' else len(window['samples'])
+
+
+def judge_history(runner, name, window, old):
+    findings, short = runner.findings, runner.sources.short
+    counted, ratio = history(window['work']['ops']), 1
+    if old:
+        ratio = 1.1 * repetitions(window) / repetitions(old)
+    added = added_passes(counted, history(old['work']['ops']) if old else {}, runner.sources, ratio)
+    def place(cause):
+        work = ', '.join(f"{method} {plural(n, 'time')}" for method, n in added[cause].items())
+        return f'{short(cause)}: {work}'
+    # Accept one place at a time, so that a new one is still a finding.
+    accepted = {}
+    for cause in list(added):
+        if excuse := findings.excuse(short(cause)):
+            accepted.setdefault(excuse['why'], []).append(place(cause))
+            del added[cause]
+    for why, places in accepted.items():
+        findings.add('note', f'Accepted history passes during "{name}"', *places, why)
+    if not added:
+        return
+    entries = runner.sessions[runner.last].entries
+    cost = cost_in_huge_session(added, counted, window['work']['cost'], entries) / repetitions(window)
+    findings.add('fail' if reads_file(added) or cost >= NOTICEABLE_MS else 'warn', f'Goes through the whole session history during "{name}"',
+                 'Reads the whole session file' if reads_file(added)
+                 else f'In a 4 GB session roughly {about(cost)} {"in total" if window["kind"] == "typing" else "for each action"}',
+                 *map(place, list(added)[:5]))
+
+
+def lookups(window, sources):
+    """Entries each place reads per action."""
+    counts = {}
+    for cause, n in (window['work']['ops'].get('getEntry', {}) if window else {}).items():
+        if cause != 'pi':
+            place = sources.place(cause)
+            counts[place] = counts.get(place, 0) + n / repetitions(window)
+    return counts
+
+
+def judge_reads(runner, name, window, small, old):
+    (few, many), (now, before, known) = runner.scenario.sizes, (lookups(w, runner.sources) for w in (window, small, old))
+    grown = [f'{before.get(place, 0):,.0f} lookups at size {few:,}, {n:,.0f} at {many:,}, from {place}' for place, n in now.items()
+             if n > max(1000, 3 * before.get(place, 0), 1.1 * known.get(place, 0))]
+    if grown:
+        runner.findings.add('fail', f'Reads more entries as it grows during "{name}"', *grown[:5])
+
+
+def prove(runner, table):
+    """Breaks what the scenario relies on. A scenario that doesn't notice measures something else."""
+    limits, noticed, missed = runner.scenario.limits, [], []
+    def expect(what, ok):
+        (noticed if ok else missed).append(what)
+    without = runner.run(runner.last, [])
+    expect('the extension is missing', bool(without['failed'] or without['problems']) and not without['exhausted'])
+    for name, measured in table.items():
+        if measured.kind == 'key':
+            silent = runner.run(runner.last, [runner.versions['new']], swallowKeys=name)
+            # Another failure proves nothing about these keys, and neither does one the scenario ignores.
+            expect(f'the keys in "{name}" do nothing', silent['keysMissed'] and bool(silent['failed'] or silent['problems']))
+    # Slow down redraws at the large size only, by a bit more than the limits allow.
+    rule = 'growthMs' if runner.last else 'ms'
+    budgets = {name: limits.get(name, {}).get(rule, verdicts.GROWTH_MS if runner.last else None)
+               for name, measured in table.items() if measured.kind in ('key', 'typing')}
+    budgets = {name: ms for name, ms in budgets.items() if ms is not None}
+    if budgets:
+        try:
+            slowed = runner.measure(1, {}, ['new'], slowFrame=1.5 * max(budgets.values()) + 5)
+            for name in budgets:
+                found = verdicts.judge(name, slowed[name], runner.scenario.sizes, limits.get(name, {}))
+                expect(f'redraws are slower in "{name}"', any(v.rule == rule and v.level == 'fail' for v in found))
+        except Stop as stop:  # The extension isn't to blame for what was broken here on purpose.
+            runner.findings.add('unclear', 'The test with slower redraws did not work', *stop.args[1:])
+    if missed:
+        runner.findings.add('unclear', 'The scenario does not notice when it is broken', *(f'Not noticed: {what}' for what in missed))
+    if noticed:
+        runner.findings.add('note', 'The scenario notices when it is broken', 'Noticed: ' + '; '.join(noticed))
+
+
+def play(sandbox, scenario, target, against, report, rounds, proving, trusted):
+    """Returns the measured times for the report, or None."""
+    findings = Findings(report, scenario, trusted)
+    log = lambda what: print(f'{scenario.name}: {what}…', file=sys.stderr)
+    try:
+        if scenario.heap and (lacking := shortage(sandbox.work, scenario.heap)):
+            raise Stop('unclear', 'This machine is too small for it', lacking)
+        runner = Runner(sandbox, scenario, target, against, findings)
+        log('counting')
+        count_work(runner)
+        log('measuring')
+        # A single round can be bad luck, and noise can hide the answer. More rounds settle most of it.
+        first, more = (1, 2) if scenario.slow else (rounds, rounds)
+        table = runner.measure(first, {})
+        found = runner.judge(table)
+        if any(v.level == 'unclear' or v.level == 'fail' and scenario.slow for v in found):
+            table = runner.measure(more, table)
+            found = runner.judge(table)
+        for v in found:
+            if v.level != 'ok':
+                findings.add(v.level, v.title, v.detail)
+        for name in set(scenario.limits) - set(table):
+            findings.add('unclear', f'There is a limit for "{name}", which was not measured')
+        findings.report_unused()
+        if proving and all(v.level == 'ok' for v in found):
+            log('breaking it on purpose')
+            prove(runner, table)
+    except Stop as stop:
+        findings.add(*stop.args)
+        return None
+    return dict(grows=scenario.grows, rounds=len(next(iter(table.values())).typical('new', 0)),
+                measured={name: dict(kind=m.kind, runs=[dict(version=side, size=scenario.sizes[i], typical=statistics.median(m.typical(side, i)),
+                                                             worst=max(m.worst(side, i))) for side, i in m.runs]) for name, m in table.items()})

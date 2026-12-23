@@ -1,0 +1,67 @@
+"""Synthetic saved sessions. Nothing in them comes from a real one."""
+import json, os, shutil, stat, subprocess
+from pathlib import Path
+
+from .target import CheckFailed
+
+FIXTURE = Path(__file__).resolve().parents[1] / 'sandbox/fixture.mjs'
+# The realistic sessions of --bench, by their number of compactions.
+SIZES = {'normal': 0, 'big': 256, 'huge': 1800}
+HUGE_ENTRIES, HUGE_HEAP_MIB = 467_000, 8192
+
+
+def realistic_session(file, size, pi):
+    """Long replies, tool results and compactions, as in real use."""
+    file.parent.mkdir(parents=True, exist_ok=True)
+    # It imports Pi's packages, so run it from a directory that resolves them.
+    (file.parent / 'node_modules').symlink_to(pi.modules)
+    script = shutil.copy(FIXTURE, file.parent)
+    done = subprocess.run([pi.node, script, file, str(SIZES[size]), '0'], cwd=file.parent, capture_output=True, text=True,
+                          env=dict(os.environ, PATH=f"{pi.node.parent}:{os.environ['PATH']}"))
+    if done.returncode:
+        raise CheckFailed(f'cannot create the test session: {done.stderr[-600:]}')
+    return json.loads(done.stdout)
+
+
+def small_entries(file, count):
+    """Many small entries behind a compaction: long history, tiny context."""
+    file.parent.mkdir(parents=True, exist_ok=True)
+    model = dict(api='faux', provider='faux', model='bench',
+                 usage=dict(input=1, output=1, cacheRead=0, cacheWrite=0, totalTokens=2,
+                            cost=dict(input=0, output=0, cacheRead=0, cacheWrite=0, total=0)))
+
+    def message(i):
+        text = [{'type': 'text', 'text': f'sample {i}'}]
+        if i == count - 5:  # A tool call that was interrupted. Extensions must not take it for a running one.
+            call = {'type': 'toolCall', 'id': 'interrupted', 'name': 'bash', 'arguments': {'command': 'sleep 100'}}
+            return dict(role='assistant', content=[call], **model, stopReason='toolUse', timestamp=1)
+        if i % 2:
+            return dict(role='assistant', content=text, **model, stopReason='stop', timestamp=1)
+        return dict(role='user', content=text, timestamp=1)
+
+    clock = '2026-01-01T00:00:00.000Z'
+    with open(file, 'w') as f:
+        def write(**entry):
+            f.write(json.dumps({'timestamp': clock, **entry}) + '\n')
+        write(type='session', version=3, id='00000000-0000-4000-8000-000000000000', cwd=str(file.parent))
+        for i in range(count):
+            write(id=f'e{i}', parentId=f'e{i - 1}' if i else None, type='message', message=message(i))
+        write(id=f'e{count}', parentId=f'e{count - 1}', type='compaction', firstKeptEntryId=f'e{count - 10}', tokensBefore=90000,
+              summary='Checked earlier samples.')
+
+
+def rewind(file, length):
+    """Forgets what the last run appended. The extension could write here, so it could have left a link to another file."""
+    if file.parent.is_symlink():
+        raise CheckFailed('the extension replaced the session directory')
+    try:
+        fd = os.open(file, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise CheckFailed(f'the extension replaced the session file: {error.strerror}') from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size < length:
+            raise CheckFailed('the extension replaced or shortened the session file')
+        os.ftruncate(fd, length)
+    finally:
+        os.close(fd)

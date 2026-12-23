@@ -26,6 +26,7 @@ export default function (pi: any) {
   }, { overlay: true }) });
   let ctxOf: any;
   pi.on("session_start", (_e: unknown, ctx: any) => { ctxOf = ctx; });
+  if (MODE === "redraws") pi.on("session_start", (_e: unknown, ctx: any) => { let n = 0; setInterval(() => ctx.ui.setStatus("n", String(++n)), 100); });
   if (MODE === "throws") pi.on("turn_end", () => { throw Error("broken on purpose"); });
   if (MODE === "terminate") pi.on("tool_call", () => ({ block: true, reason: "denied", terminate: true }));
   if (MODE === "link") pi.on("session_shutdown", (_e: unknown, ctx: any) => {

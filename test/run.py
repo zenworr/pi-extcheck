@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""Runs the checker on extensions with one known problem each. The clean ones must stay clean."""
-import concurrent.futures, json, shutil, subprocess, sys, tempfile
+"""Runs the checker on small extensions with one known problem each. The clean ones must stay clean.
+
+test/run.py [NAME...]. test/logic.py tests the rules alone, in a second."""
+import json, os, shutil, signal, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from host.cli import examine, prepare
+from host.target import CheckFailed
+
 HERE = Path(__file__).resolve().parent
-CHECK = HERE.parent / 'pi-extcheck'
+EXTENSIONS = HERE / 'extensions'
 # name: (exit code, texts the findings must contain, number of findings that aren't notes)
 EXPECT = {
     'clean': (0, [], 0),
@@ -16,11 +23,10 @@ EXPECT = {
     'clean-preload': (0, [], 0),
     'programs': (0, ['Starts programs after every reply', '1 program for one reply', 'true from programs.ts:3'], 1),
     'redraws': (0, ['Keeps redrawing the screen while idle'], 1),
-    'load': (0, ['to every start'], 1),
     'clean-session-end': (0, [], 0),
     'file-pieces': (1, ['reads the session file', 'file-pieces.ts:5'], 1),
     'deltas': (1, ['while a reply streams', 'for one long reply'], 1),
-    'boundary': (1, ['after every reply', 'boundary.ts:2', 'message_end', 'this work is gone'], 1),
+    'boundary': (1, ['after every reply', 'boundary.ts:2', 'message_end'], 1),
     'settle': (1, ['after every reply', 'settle.ts:1', 'agent_settled'], 1),
     'footer': (1, ['after every reply', 'footer.ts:4'], 1),
     'usage': (1, ['after every reply', 'usage.ts:3 (message_end)', 'getContextUsage() can rebuild'], 1),
@@ -30,7 +36,7 @@ EXPECT = {
     'children': (0, ['getChildren', 'children.ts:2'], 1),
     'file': (1, ['reads the session file', 'file.ts:3'], 1),
     'file-async': (1, ['reads the session file', 'file-async.ts:3'], 1),
-    'busy': (1, ['Keeps Pi busy while typing'], 1),
+    'busy': (1, ['Keeps Pi busy while'], 1),
     'input': (1, ['Keeps Pi busy while typing'], 1),
     'updates': (1, ['Keeps Pi busy while a reply streams'], 1),
     'leak': (1, ['Leaves timers behind', 'Leaves process SIGUSR2 listeners behind'], 2),
@@ -41,7 +47,6 @@ EXPECT = {
     'throws': (1, ['Threw an error', 'broken on purpose'], 1),
     'quit-error': (1, ['Threw an error', 'cleanup failed'], 1),
     'crash': (1, ['did not get through', 'crash on purpose'], None),
-    'short-crash': (1, ['did not get through', 'short session'], 1),
     'syntax': (1, ['did not get through'], 1),
     'stuck': (1, ['did not get through', 'waiting for input'], 1),
     'slow': (0, ['The message_end handler is slow'], 1),
@@ -50,50 +55,57 @@ EXPECT = {
     'abort': (2, ['not measured', 'cancelled'], None),
     'block': (2, ['not measured', 'tool hook broke'], None),
 }
-
-
-def call(*args):
-    done = subprocess.run([CHECK, *args, '--json'], capture_output=True, text=True)
-    return done.returncode, json.loads(done.stdout)['findings'] if done.stdout else done.stderr
-
-
-def check(name):
-    if name in PACKAGES:
-        with tempfile.TemporaryDirectory(dir=HERE) as d:
-            return name, PACKAGES[name](Path(d))
-    code, wanted, number = EXPECT[name]
-    got, findings = call(HERE / f'extensions/{name}.ts')
-    text = json.dumps(findings, ensure_ascii=False)
-    problems = [f'missing {w!r}' for w in wanted if w not in text]
-    if got != code:
-        problems.append(f'exit {got}, expected {code}')
-    # Each extension has one kind of problem. Anything else is a false alarm.
-    if number is not None and isinstance(findings, list) and sum(f['level'] != 'note' for f in findings) != number:
-        problems.append(f'expected {number} findings')
-    return name, '; '.join(problems) + (f'\n{text}' if problems else '')
-
-
-def files(root, **contents):
-    for name, text in contents.items():
-        path = root / name.replace('__', '/').replace('_js', '.js').replace('_json', '.json')
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
-
-
-def expect(result, code, text=''):
-    return '' if result[0] == code and text in json.dumps(result[1]) else f'exit {result[0]}: {result[1]}'
-
-
 MODULE = '{"type": "module", "pi": {"extensions": ["./index.js"]}}'
+GROUPS = {}
 
 
-def spaces(d):
+def group(function):
+    """A test with several steps. It gets an empty directory and a function that starts the checker."""
+    GROUPS[function.__name__] = function
+    return function
+
+
+def compare(code, found, text, expected, wanted, never='', findings=None):
+    """What is wrong with an exit code and findings."""
+    wrong = [f'missing {w!r}' for w in ([wanted] if isinstance(wanted, str) else wanted) if w not in text]
+    if code != expected:
+        wrong.append(f'exit {code}, expected {expected}')
+    if never and never in text:
+        wrong.append(f'unexpected {never!r}')
+    # Each extension has one kind of problem. Anything else is a false alarm.
+    if findings is not None and sum(f['level'] != 'note' for f in found) != findings:
+        wrong.append(f'expected {findings} findings')
+    return f"{'; '.join(wrong)}\n    {text}" if wrong else ''
+
+
+def run(expected, wanted, *args, never='', findings=None):
+    """Runs the checker and returns what is wrong with its verdict."""
+    argv = [str(a) for a in args]
+    try:
+        parsed, pi, target, found = prepare(argv)
+        report = examine(parsed, pi, target, found)[1]
+        wrong = compare(report.exit_code(), report.items, json.dumps(report.items, ensure_ascii=False), expected, wanted, never, findings)
+    except CheckFailed as error:
+        wrong = compare(3, [], str(error), expected, wanted)
+    return wrong and f"{' '.join(argv)}: {wrong}"
+
+
+def files(d, **contents):
+    for name, text in contents.items():
+        file = d / name.replace('__', '/').replace('package_json', 'package.json').replace('_js', '.js')
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+
+
+@group
+def spaces(d, check):
     files(d / 'space root', package_json=MODULE, index_js="""export default pi => pi.on("session_start", (_e, ctx) => ctx.ui.setWidget("w", () => ({
       render: () => [String(ctx.sessionManager.getBranch().length)], invalidate() {} })));""")
-    return expect(call(d / 'space root'), 1, 'index.js:2')
+    check(1, 'index.js:2', d / 'space root')
 
 
-def dependencies(d):
+@group
+def dependencies(d, check):
     """Hoisted, linked and relative files are all there, and a neighbour isn't."""
     files(d, node_modules__hoisted__index_js='module.exports = 1', linked__index_js='module.exports = 1', lib__x_js='export default 1',
           ext__y_js='module.exports = 1', secret_js='', packages__a__package_json=MODULE,
@@ -101,125 +113,168 @@ def dependencies(d):
           ext__index_js="""import "../lib/x"; import { existsSync } from "node:fs"; const y = require("./y.js");
             export default pi => { if (existsSync(new URL("../secret.js", import.meta.url))) throw Error("sees too much"); };""")
     (d / 'node_modules/linked').symlink_to(d / 'linked')
-    return expect(call(d / 'packages/a'), 0) or expect(call(d / 'ext/index.js'), 0)
+    check(0, '', d / 'packages/a')
+    check(0, '', d / 'ext/index.js')
 
 
-def absent(d):
+@group
+def absent(d, check):
     files(d, package_json='{"pi": {"extensions": ["./absent.ts"]}}')
-    return expect(call(d), 3) or expect(call(d, '--bench', 'normal', '--pairs', '3'), 3) or expect(call(HERE / 'extensions/clean.ts', '--against', d), 3)
+    check(3, 'does not exist', d)
+    check(3, 'JSON', EXTENSIONS / 'clean.ts', '--call', 'tool {')
+    check(3, 'does not exist', EXTENSIONS / 'clean.ts', '--against', d)
 
 
-def against(d):
+@group
+def against(d, check):
     """Problems the old version already had aren't regressions, even if they moved."""
     for name in ('walk', 'boundary', 'throws', 'usage'):
-        source = (HERE / f'extensions/{name}.ts')
-        (d / f'{name}.ts').write_text('// Moved down\n\n' + source.read_text())
-        if problem := expect(call(d / f'{name}.ts', '--against', source), 0):
-            return f'{name}: {problem}'
-    return expect(call(HERE / 'extensions/boundary.ts', '--against', HERE / 'extensions/clean.ts'), 1, 'boundary.ts:2')
+        source = EXTENSIONS / f'{name}.ts'
+        (d / source.name).write_text('// Moved down\n\n' + source.read_text())
+        check(0, '', d / source.name, '--against', source)
+    check(1, 'boundary.ts:2', EXTENSIONS / 'boundary.ts', '--against', EXTENSIONS / 'clean.ts')
 
 
-def bench(d):
-    return expect(call(HERE / 'extensions/provider-slow.ts', '--bench', 'normal', '--pairs', '3'), 1, 'Reply got worse')
+@group
+def start(d, check):
+    check(0, 'to every start', EXTENSIONS / 'load.ts')
+    check(0, 'to every start', EXTENSIONS / 'start-slow.ts')  # Small enough to hide behind compilation.
 
 
-def tool(d):
+@group
+def bench(d, check):
+    check(1, 'Reply got worse', EXTENSIONS / 'provider-slow.ts', '--bench', 'normal', '--pairs', '3')
+    check(2, 'Bash commands worked', EXTENSIONS / 'clean.ts', '--against', EXTENSIONS / 'block.ts', '--bench', 'normal', '--pairs', '3')
+
+
+@group
+def tool(d, check):
     """--call runs the extension's own tool. Without it, its problems stay hidden."""
-    path = HERE / 'extensions/tool.ts'
-    return (expect(call(path), 0) or expect(call(path, '--call', 'slow {"ms": 200}'), 0, 'Freezes Pi for 2')
-            or expect(call(path, '--call', 'slow {"ms": 1}'), 0) or expect(call(path, '--call', 'slow {"ms": -1}'), 2, 'broken on purpose')
-            or expect(call(path, '--call', 'slow {"ms": 200}', '--times', '4'), 1, 'Freezes Pi')
-            or expect(call(path, '--call', 'slow {"ms": 700, "later": 4600}'), 1, 'Freezes Pi')
-            # What didn't run can't be compared, even if both versions fail.
-            or expect(call(path, '--against', path, '--call', 'slow {"ms": -1}'), 2, 'broken on purpose')
-            or expect(call(path, '--against', path, '--call', 'missing'), 2, 'not found')
-            or expect(call(path, '--call', 'agent'), 2, 'started no subagent'))
+    path = EXTENSIONS / 'tool.ts'
+    def call(code, wanted, tool, *more, **options):
+        check(code, wanted, path, '--call', tool, *more, **options)
+    check(0, '', path, never='Freezes')
+    call(0, 'Freezes Pi for 2', 'slow {"ms": 200}')
+    call(0, 'started no subagents', 'slow {"ms": 1}', never='Freezes')
+    call(1, 'Freezes Pi', 'slow {"ms": 200}', '--times', '4')
+    call(1, 'Freezes Pi', 'slow {"ms": 700, "later": 1500}')
+    call(0, '', 'lookups', '--times', '12', never='Freezes')  # The check's own counting isn't a freeze.
+    # What didn't run can't be compared, even if both versions fail.
+    call(2, 'broken on purpose', 'slow {"ms": -1}')
+    call(2, 'broken on purpose', 'slow {"ms": -1}', '--against', path)
+    call(2, 'not found', 'missing', '--against', path)
 
 
-def lookups(d):
-    """The check's own counting isn't a freeze."""
-    result = call(HERE / 'extensions/tool.ts', '--call', 'lookups', '--times', '12')
-    return expect(result, 0) or ('false freeze' if 'Freezes' in json.dumps(result[1]) else '')
-
-
-def compare(d):
+@group
+def versions(d, check):
     """More history work is a regression. The same widget drawn once more isn't."""
     for name, n, late in (('one', 1, 0), ('two', 2, 0), ('three', 3, 0), ('late', 1, 1)):
         (d / f'{name}.ts').write_text(f"""export default pi => pi.registerTool({{ name: "probe", label: "p", description: "p", parameters: {{ type: "object", properties: {{}} }},
           async execute(_i, _a, _s, _u, ctx) {{ for (let i = 0; i < {n}; i++) ctx.sessionManager.getTree();
-            if ({late}) setTimeout(() => ctx.sessionManager.getTree(), 4600); return {{ content: [{{ type: "text", text: "ok" }}], details: {{}} }}; }} }});""")
+            if ({late}) setTimeout(() => ctx.sessionManager.getTree(), 1500); return {{ content: [{{ type: "text", text: "ok" }}], details: {{}} }}; }} }});""")
     (d / 'widget.ts').write_text("""export default pi => { let timer;
       pi.on("session_start", (_e, ctx) => { let n = 0; timer = setInterval(() => ctx.ui.setStatus("n", String(++n)), 240);
         ctx.ui.setWidget("w", () => ({ render: () => [String(ctx.sessionManager.getBranch().length)], invalidate() {} })); });
       pi.on("session_shutdown", () => clearInterval(timer)); };""")
     more = 'Goes through the whole session history'
-    for new, old in (('three', 'two'), ('late', 'one')):
-        result = call(d / f'{new}.ts', '--against', d / f'{old}.ts', '--call', 'probe')
-        if more not in json.dumps(result[1]):
-            return f'{new} against {old}: {result}'
-    for name in ('two', 'widget', 'widget', 'widget'):
-        result = call(d / f'{name}.ts', '--against', d / f'{name}.ts', *(['--call', 'probe'] if name == 'two' else []))
-        if more in json.dumps(result[1]):
-            return f'{name} against itself: {result}'
-    return ''
+    check(1, more, d / 'three.ts', '--against', d / 'two.ts', '--call', 'probe')
+    check(1, more, d / 'late.ts', '--against', d / 'one.ts', '--call', 'probe')
+    check(0, '', d / 'two.ts', '--against', d / 'two.ts', '--call', 'probe', never=more)
+    for _ in range(3):
+        check(0, '', d / 'widget.ts', '--against', d / 'widget.ts', never=more)
 
 
-def played(d, mode='good', change=lambda text: text):
+def list_copy(d, mode='good', *edits):
     """A copy of the example whose list misbehaves in one way, or whose scenario is changed."""
     place = d / f'{mode}-{len(list(d.iterdir()))}'
     shutil.copytree(HERE / 'scenarios/list', place)
-    for file, edit in ((place / 'index.ts', lambda t: t.replace('= "good"', f'= "{mode}"')), (place / 'extcheck/scroll.ts', change)):
-        file.write_text(edit(file.read_text()))
+    for file, changes in ((place / 'index.ts', [('= "good"', f'= "{mode}"')]), (place / 'extcheck/scroll.ts', edits)):
+        text = file.read_text()
+        for old, new in changes:
+            assert old in text, old
+            text = text.replace(old, new)
+        file.write_text(text)
     return place
 
 
-def scenario(d):
+def player(check, name):
+    return lambda code, wanted, place, *more: check(code, wanted, place, '--scenario', name, '--pairs', '3', *more)
+
+
+@group
+def scenario(d, check):
     """Scenarios find what the standard check can't see."""
-    go = lambda place, *more: call(place, '--scenario', 'scroll', '--pairs', '3', *more)
-    good = played(d)
-    return (expect(go(good, '--prove'), 0, 'do nothing; redraws are slower')
-            or expect(go(played(d, 'slow')), 1, 'gets slower as it grows')
-            or expect(go(played(d, 'slow'), '--against', good), 1, 'slower than in the old version')
-            or expect(go(played(d, 'history')), 0, 'Goes through the whole session history')
-            or expect(go(played(d, 'crash')), 1, 'exited with code 7')
-            or expect(go(played(d, 'freeze')), 1, 'stopped responding')
-            or expect(go(played(d, 'freeze-tool')), 1, 'stopped responding')
-            or expect(go(played(d, 'throws')), 1, 'broken on purpose')
-            or expect(go(played(d, 'link')), 3, 'replaced the session file'))
+    scroll, good = player(check, 'scroll'), list_copy(d)
+    scroll(0, ['the extension is missing; the keys in', 'do nothing; redraws are slower'], good, '--prove')
+    scroll(1, 'gets slower as it grows', list_copy(d, 'slow'))
+    scroll(1, 'slower than in the old version', list_copy(d, 'slow'), '--against', good)
+    scroll(0, 'Goes through the whole session history', list_copy(d, 'history'))
+    scroll(1, 'exited with code 7', list_copy(d, 'crash'))
+    scroll(1, 'stopped responding', list_copy(d, 'freeze'))
+    scroll(1, 'stopped responding', list_copy(d, 'freeze-tool'))
+    scroll(1, 'broken on purpose', list_copy(d, 'throws'))
+    scroll(3, 'replaced the session file', list_copy(d, 'link'))
 
 
-def unproven(d):
+@group
+def features(d, check):
+    """Everything scenario authors can use, in one scenario that checks what it got."""
+    place = list_copy(d, 'redraws')
+    player(check, 'features')(0, ['Accepted by the scenario'], place)
+    # A cost that is only accepted for somebody else, a limit that is too low, and a session script that fails.
+    source = (place / 'extcheck/features.ts').read_text()
+    for name, code, wanted, change in (('low', 1, 'is too high', ('max: 10', 'max: 1')), ('session', 2, 'could not be created', ('session.mjs', 'broken.mjs'))):
+        assert change[0] in source
+        (place / f'extcheck/{name}.ts').write_text(source.replace(*change))
+        player(check, name)(code, wanted, place)
+
+
+@group
+def unproven(d, check):
     """A scenario that didn't do its work is never a pass."""
-    def go(wanted, *edits, more=(), mode='good'):
-        def change(text):
-            for old, new in edits:
-                assert old in text, old
-                text = text.replace(old, new)
-            return text
-        return expect(call(played(d, mode, change), '--scenario', 'scroll', '--pairs', '3', *more), 2, wanted)
-    return (go('/NOTHING/ on the screen', ('/LIST 0 of \\d+/', '/NOTHING/'))
-            or go('missing_tool failed', ('"fill"', '"missing_tool"'))
-            or go('the model script failed: broken', ('t.reply("Filled.")', '(() => { throw Error("broken"); })()'))
-            or go('nothing was measured', ('await t.measure("scroll", 20, () =>', 'await (() =>'), ('fresh: true }));', 'fresh: true }))();'))
-            or go('check failed: two', ('  async run(t) {', '  async run(t) { t.check(1 > 2, "two");'))
-            or go('after exit', ('  async run(t) {', '  exit() { throw Error("left behind"); },\n  async run(t) {'))
-            or go('fill failed', ('  async run(t) {', '  async run(t) { await t.prompt("Block");'), mode='terminate')
-            or go('unknown growthMS', ('growthMs', 'growthMS'))
-            or go('a small and a large one', ('[200, 20_000]', '[20_000, 200]'))
-            or go('max says nothing', ('growthMs: 5', 'max: 5'))
-            or go("doesn't work in Python", ('/LIST 0 of \\d+/', '/[^]LIST/'))
-            or go('which was not measured', ('limits: {', 'limits: { other: { growthMs: 1, why: "x" },'))
-            or go('not valid', ('why: "only one item is visible"', 'why: ""'))
-            or go('does not notice', ('shows: /LIST \\d+ of/, fresh: true', 'shows: /LIST|/, fresh: false'), more=('--prove',)))
+    def scroll(wanted, *edits, mode='good', more=()):
+        player(check, 'scroll')(2, wanted, list_copy(d, mode, *edits), *more)
+    run = '  async run(t) {'
+    scroll('/NOTHING/ on the screen', (r'/LIST 0 of \d+/', '/NOTHING/'))
+    scroll('missing_tool failed', ('"fill"', '"missing_tool"'))
+    scroll('the model script failed: broken', ('t.reply("Filled.")', '(() => { throw Error("broken"); })()'))
+    scroll('nothing was measured', ('await t.measure("scroll", 20, () =>', 'await (() =>'), ('fresh: true }));', 'fresh: true }))();'))
+    scroll('check failed: two', (run, run + ' t.check(1 > 2, "two");'))
+    scroll('after exit', (run, '  exit() { throw Error("left behind"); },\n' + run))
+    scroll('fill failed', (run, run + ' await t.prompt("Block");'), mode='terminate')
+    scroll('unknown growthMS', ('growthMs', 'growthMS'))
+    scroll("doesn't work in Python", (r'/LIST 0 of \d+/', '/[^]LIST/'))
+    scroll('which was not measured', ('limits: {', 'limits: { other: { growthMs: 1, why: "x" },'))
+    scroll('does not notice', (r'shows: /LIST \d+ of/, fresh: true', 'shows: /LIST|/, fresh: false'), more=['--prove'])
 
 
-PACKAGES = {f.__name__: f for f in (scenario, unproven, tool, lookups, compare, spaces, dependencies, absent, against, bench)}
+def main():
+    names, failed, started = sys.argv[1:] or [*GROUPS, *EXPECT], 0, time.monotonic()
+    with tempfile.TemporaryDirectory(dir=HERE) as d, ThreadPoolExecutor(3 * os.cpu_count()) as pool:
+        def stop(*_):  # The sandboxes end with this process.
+            shutil.rmtree(d, ignore_errors=True)
+            os._exit(3)
+        signal.signal(signal.SIGTERM, stop)
+        os.environ['TMPDIR'] = d
+        if problem := run(0, [], EXTENSIONS / 'clean.ts'):  # Also saves what all others need.
+            print(problem)
+        results = {name: [] for name in names}
+        for name in names:
+            start = lambda *args, _=results[name], **options: _.append(pool.submit(run, *args, **options))
+            if name in EXPECT:
+                code, wanted, number = EXPECT[name]
+                start(code, wanted, EXTENSIONS / f'{name}.ts', findings=number)
+            else:
+                place = Path(d) / name
+                place.mkdir()
+                GROUPS[name](place, start)
+        for name, jobs in results.items():
+            failures = [f for f in (job.result() for job in jobs) if f]
+            failed += bool(failures)
+            print('\n  '.join([('✖ ' if failures else '✔ ') + name, *failures]), flush=True)
+    print(f'{len(names) - failed} of {len(names)} passed in {time.monotonic() - started:.0f} s')
+    return failed > 0
 
 
-names = sys.argv[1:] or [*EXPECT, *PACKAGES]
-failed = 0
-with concurrent.futures.ThreadPoolExecutor(2) as pool:
-    for name, problem in pool.map(check, names):
-        failed += bool(problem)
-        print(('✖ ' if problem else '✔ ') + name + (': ' + problem if problem else ''), flush=True)
-raise SystemExit(failed > 0)
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,123 @@
+"""The command line: reads the arguments, picks the checks and prints the result."""
+import argparse, json, os, shutil, sys, tempfile
+from pathlib import Path
+
+from . import scenarios
+from .bench import bench
+from .check import check
+from .findings import Report, Stop
+from .sandbox import Sandbox
+from .sessions import SIZES
+from .show import show
+from .target import CheckFailed, find_extension, locate
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):  # argparse would exit with 2, which means inconclusive.
+        raise CheckFailed(message)
+
+
+def arguments(argv):
+    parser = Parser(prog='pi-extcheck', description='Checks what a Pi extension costs, on demand, in the real Pi terminal and without network access.',
+                    epilog='Exit codes: 0 nothing found, 1 problems found, 2 inconclusive, 3 the check itself failed.')
+    parser.add_argument('extension', help='extension file, package directory or npm:NAME')
+    parser.add_argument('--against', metavar='OLD', help='compare with an older version instead of plain Pi')
+    parser.add_argument('--call', metavar="'TOOL JSON'", help='also run this tool of the extension, in the sandbox. Subagents get a scripted model')
+    parser.add_argument('--times', type=int, default=1, metavar='N', help='make N of these calls at once')
+    parser.add_argument('--scenario', metavar='NAME', action='append', help="run only this scenario from the extension's extcheck/ directory. Can be repeated")
+    parser.add_argument('--scenarios', metavar='DIR', help='take the scenarios from another directory')
+    parser.add_argument('--list', action='store_true', help='list the scenarios')
+    parser.add_argument('--prove', action='store_true', help='also break each scenario on purpose, to show that it notices')
+    parser.add_argument('--bench', choices=SIZES, help='measure time instead of counting work: normal, big (583 MB) or huge (4.1 GB) session')
+    parser.add_argument('--pairs', type=int, default=3, help='rounds of --bench and scenarios, doubled once if inconclusive (default 3)')
+    parser.add_argument('--pi', metavar='CLI', help="Pi's cli.js (default: the installed Pi)")
+    parser.add_argument('--json', action='store_true', help='print everything as JSON')
+    parser.add_argument('--keep', action='store_true', help='keep the work directory')
+    args = parser.parse_args(argv)
+    if args.pairs < 3:
+        parser.error('--pairs must be at least 3')
+    if sum(map(bool, (args.scenario, args.bench, args.call))) > 1:
+        parser.error('--scenario, --bench and --call cannot be combined')
+    if args.call:
+        name, _, given = args.call.partition(' ')
+        try:
+            args.call = dict(name=name, args=json.loads(given or '{}'), times=max(1, args.times))
+        except ValueError as error:
+            parser.error(f'--call needs a tool name and JSON arguments: {error}')
+    return args
+
+
+def play_scenarios(args, sandbox, target, against, report, found):
+    played, skipped = {}, []
+    for name in args.scenario or found:
+        try:
+            scenario = scenarios.read(sandbox, name, found[name])
+        except Stop as stop:
+            level, title, *details = stop.args
+            report.add(level, f'{name}: {title}', *details)
+            played[name] = None
+            continue
+        if scenario.slow and not args.scenario:
+            skipped.append(name)
+            continue
+        # An author may accept a cost for their own users, not for someone who checks the package.
+        trusted = not args.extension.startswith('npm:')
+        played[name] = scenarios.play(sandbox, scenario, target, against, report, args.pairs, args.prove, trusted)
+    return dict(scenarios=played, skipped=skipped)
+
+
+def run(args, sandbox, target, against, report, found):
+    """Returns the details for the report and the raw results."""
+    details, raw = {}, {}
+    try:
+        if args.bench:
+            details, raw = bench(sandbox, target, against, report, args.bench, args.pairs)
+        elif not args.scenario:
+            details, raw = check(sandbox, target, against, report, args.call)
+    except Stop as stop:
+        report.add(*stop.args)
+    return {**details, **play_scenarios(args, sandbox, target, against, report, [] if args.bench or args.call else found)}, raw
+
+
+def examine(args, pi, target, found):
+    """Returns the report, its details and the raw results."""
+    against = find_extension(args.against, pi) if args.against else None
+    report = Report()
+    if not pi.version.startswith('1.11.'):
+        report.add('note', f'Written for Pi 1.11; this is {pi.version}', 'New expensive paths in Pi may be missing.')
+    work = Path(tempfile.mkdtemp(prefix='pi-extcheck-', dir=os.environ.get('TMPDIR', '/var/tmp')))
+    try:
+        details, raw = run(args, Sandbox(pi, work, args.keep), target, against, report, found)
+    finally:
+        if args.keep:
+            print(f'Kept {work}', file=sys.stderr)
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+    return against, report, details, raw
+
+
+def prepare(argv):
+    """Returns the arguments, Pi, the extension and its scenarios."""
+    args = arguments(argv)
+    pi = locate(args.pi)
+    target = find_extension(args.extension, pi)
+    found = scenarios.discover(target, args.scenarios)
+    if unknown := [name for name in args.scenario or [] if name not in found]:
+        raise CheckFailed(f"no scenario named {unknown[0]}. There is: {', '.join(found) or 'none'}")
+    return args, pi, target, found
+
+
+def main(argv):
+    """Returns the exit code."""
+    if sys.platform != 'linux':
+        raise CheckFailed('needs Linux')
+    args, pi, target, found = prepare(argv)
+    if args.list:
+        print('\n'.join(f'{name}  {file}' for name, file in found.items()) or 'No scenarios')
+        return 0
+    against, report, details, raw = examine(args, pi, target, found)
+    if args.json:
+        print(json.dumps(dict(pi=pi.version, extension=str(target.path), findings=report.items, details=details, raw=raw), indent=1))
+    else:
+        show(target, against, pi, report, details, plain_reference=not args.scenario)
+    return report.exit_code()

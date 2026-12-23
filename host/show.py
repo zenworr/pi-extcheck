@@ -1,0 +1,58 @@
+"""Prints the report for people."""
+import sys
+
+from .bench import UNIT
+from .findings import plural
+
+MARKS = {'fail': ('✖', 31), 'warn': ('!', 33), 'unclear': ('?', 33), 'note': ('·', 36)}
+
+
+def show(target, against, pi, report, details, plain_reference):
+    beside = against.path if against else 'plain Pi' if plain_reference else None
+    print(f'{target.path.name} on Pi {pi.version}' + (f', compared with {beside}' if beside else '') + '\n')
+    show_findings(report)
+    if 'metrics' in details:
+        show_benchmark(details)
+    for name, played in details['scenarios'].items():
+        show_scenario(name, played, against)
+    if details['skipped']:
+        print('\nSlow scenarios, run them with --scenario: ' + ', '.join(details['skipped']))
+    if 'tested' in details:
+        show_coverage(details)
+
+
+def show_findings(report):
+    for level, (mark, colour) in MARKS.items():
+        for item in report.items:
+            if item['level'] == level:
+                print((f'\x1b[{colour}m{mark}\x1b[0m' if sys.stdout.isatty() else mark) + ' ' + item['title'])
+                for detail in item['details']:
+                    print('    ' + detail.replace('\n', '\n    '))
+    if not report.has('fail', 'unclear', 'warn'):
+        print('✔ No problems found in the parts tested')
+
+
+def show_benchmark(details):
+    print(f"\n{'':10}{'before':>12}{'extension':>12}{'noise':>10}   "
+          f"({details['pairs']} rounds, {details['bytes'] / 1e6:,.1f} MB, {details['entries']:,} entries)")
+    for metric, m in details['metrics'].items():
+        print(f"{metric:10}{m['before']:12.1f}{m['extension']:12.1f}{m['noise']:10.1f} {UNIT.get(metric, 'ms'):4}{m['verdict']}")
+
+
+def show_scenario(name, played, against):
+    if not played:
+        print(f'\n{name}: not measured')
+        return
+    print(f"\n{name}: {played['grows']} ({plural(played['rounds'], 'round')})")
+    heads = [f"{run['size']:,}" + (f" {run['version']}" if against else '') for run in next(iter(played['measured'].values()))['runs']]
+    print(f"  {'typical ms (longest block)':30}" + ''.join(f'{head:>20}' for head in heads))
+    for what, measured in played['measured'].items():
+        worst = lambda run: '' if measured['kind'] == 'value' else f"({run['worst']:.0f})"
+        print(f'  {what:30}' + ''.join(f"{run['typical']:12,.1f} {worst(run):>7}" for run in measured['runs']))
+
+
+def show_coverage(details):
+    print('\nTested: ' + ', '.join(details['tested']))
+    untested = [('commands', [f'/{c}' for c in details['commands']]), ('tools', details['tools']), ('events that never happened', details['events'])]
+    if any(names for _, names in untested):
+        print('Not tested: ' + '; '.join(f'{kind}: {", ".join(names)}' for kind, names in untested if names))

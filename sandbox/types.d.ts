@@ -26,7 +26,8 @@ export interface Scenario {
   /** One line: what is larger at the large size. */
   grows: string;
   sizes: [small: number, large: number] | [only: number];
-  /** The saved session Pi opens: a number of entries (default 2,000), "big" (583 MB), "huge" (4.1 GB), or a script run as `node SCRIPT FILE SIZE`. */
+  /** The saved session Pi opens: a number of entries (default 2,000), "big" (583 MB), "huge" (4.1 GB), or a script run as
+   * `node SCRIPT FILE SIZE`, which has to record its working directory as the session's cwd. */
   session?: number | "big" | "huge" | string;
   /** Files to create before the extension loads. Names start with project/ or agent/. */
   files?(size: number): Record<string, string>;
