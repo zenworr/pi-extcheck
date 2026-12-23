@@ -363,6 +363,8 @@ def plain_run(sandbox):
             return json.loads((sandbox.saved / 'result.json').read_text())
         result = run_one(sandbox, 'plain', [], LONG)
         if not trouble(result, 'the standard check', 'plain Pi'):
+            # Scenarios need more of the probe. Compile that now as well.
+            sandbox.run('launch', session_file(sandbox.work / 'sessions/plain'), cache=sandbox.work / 'cache-plain', prime=True)
             sandbox.saved.parent.mkdir(parents=True, exist_ok=True)
             draft = Path(tempfile.mkdtemp(prefix='draft-', dir=sandbox.saved.parent))
             for name in COMPILED:

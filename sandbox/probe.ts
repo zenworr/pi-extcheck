@@ -72,7 +72,10 @@ async function start() {
     const { describeScenario, loadScenario, scenarioScript } = await import("./scenario.ts"), scenario = await loadScenario(spec.scenario);
     if (spec.mode === "describe") send({ event: "described", scenario: await describeScenario(scenario) });
     script = scenarioScript(scenario, spec, host);
-  } else script = (await import("./standard.ts")).standardScript(host, spec.call);
+  } else {
+    if (spec.prime) await import("./scenario.ts");
+    script = (await import("./standard.ts")).standardScript(host, spec.call);
+  }
   const provider = createProvider(script, counters, kindOf);
 
   observe();
