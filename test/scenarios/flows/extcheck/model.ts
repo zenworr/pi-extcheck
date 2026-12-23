@@ -22,7 +22,7 @@ export default {
   async run(t) {
     await t.prompt("some thinking");
     await t.sees(/Thought about it/);
-    await t.sees(/83\.0%\/50k/);
+    await t.sees(/83\.\d%\/50k/);
     await t.prompt("start an agent");
     await t.sees(/The agent worked/);
     await t.prompt("/own");

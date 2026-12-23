@@ -170,6 +170,9 @@ def scenario_binds(place):
 def require_loaded(result, extensions, companions, builtin):
     if missing := re.search(r'Cannot find (?:module|package) .{0,200}', (result['failed'] or '').replace('\n', ' ')):
         raise CheckFailed(f'the extension needs a file the check could not provide. {missing[0]}')
+    names = [str(c.path) for c in companions] + builtin
+    if blamed := next((name for name in names if f'Failed to load extension "{name}' in (result['failed'] or '')), None):
+        raise CheckFailed(f'{blamed} did not load beside the extension. {result["failed"][-300:]}')
     if result['failed'] or not result['inventory']:
         return
     loaded = [Path(file).resolve() for file in result['inventory']['loaded']]

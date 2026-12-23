@@ -286,6 +286,50 @@ def unproven(d, check):
     scroll('does not notice', (r'shows: /LIST \d+ of/, fresh: true', 'shows: /LIST|/, fresh: false'), more=['--prove'])
 
 
+@group
+def flows(d, check):
+    """Whatever a user can do in Pi, a scenario can too. Its extension fails if a part doesn't work."""
+    place, beside = HERE / 'scenarios/flows', HERE / 'scenarios/beside/index.ts'
+    for name in 'model', 'terminal', 'sessions', 'trust':
+        player(check, name)(0, '', place)
+    player(check, 'beside')(0, '', place, '--with', beside)
+    player(check, 'beside')(2, 'Allow it with --with', place)
+    player(check, 'terminal')(0, 'the extension is missing', place, '--prove')
+
+
+@group
+def misuse(d, check):
+    """Mistakes that would otherwise look like a pass."""
+    def flow(wanted, run, code=2, model='() => "Fine."', more=''):
+        place = d / f'flow-{len(list(d.iterdir()))}'
+        shutil.copytree(HERE / 'scenarios/flows', place)
+        (place / 'extcheck/x.ts').write_text(f'export default {{ {more} model: {model}, async run(t) {{ {run} }} }};')
+        player(check, 'x')(code, wanted, place)
+    good = 'await t.prompt("hi"); t.check(true, "fine");'
+    flow('', good, code=0)
+    flow('nothing was measured or checked', 'await t.prompt("hi");')
+    flow(r'ended \"error\"', good, model='(_, t) => t.fail("no")')
+    flow(r'ended \"aborted\"', 'const p = t.prompt("hi"); await t.delta("a", "x"); await t.press("escape"); await p; t.check(true, "");', model='(_, t) => t.stream("a")')
+    flow(r'ended \"well\"', 'await t.prompt("hi", { ends: "error" }); t.check(true, "");')
+    flow('no prompt waited for', 'const over = t.event("agent_settled"); await t.press("alt+s"); await over; t.check(true, "");', model='(_, t) => t.fail("no")')
+    flow('got a promise', good + 't.check(t.sleep(1), "a promise");')
+    flow('without waiting for t.sees(/never/)', good + 't.sees(/never/); await t.sleep(300);')
+    flow('is already open', good + 't.signal("a"); t.signal("a");')
+    flow("can't be combined", good, model='(_, t) => [t.stream("a"), t.call("agent", {})]')
+    flow('returned no reply', good, model='() => {}')
+    flow("must not be async", good, more='async exit() {},')
+    flow('unknown property setup', good, more='setup() {},')
+    flow('there is no key ctrl+foo', good + 'await t.press("ctrl+foo");')
+    flow('was not on the screen before the key', good + 'await t.press("a", { gone: /NOTHING/ });')
+    flow('was never on the screen', good + 'await t.gone(/NOTHING/);')
+    flow('there was no agent_end within', 'await t.event("agent_end", { within: 0.3 });')
+    flow('must start with project/', good, more='files: () => ({ "../x": "" }),')
+    flow('Use pi.extensions', good, more='pi: { settings: { extensions: ["x"] } },')
+    flow('builtin:nothing did not load beside', good, code=3, more='pi: { extensions: ["builtin:nothing"] },')
+    flow('exited with code', good, code=1, more='pi: { flags: { nothing: true } },')
+    flow('the window already has this size', good + 'await t.resize({ columns: 128 });')
+
+
 def main():
     standard.EAGER = False
     names, failed, started = sys.argv[1:] or [*GROUPS, *EXPECT], 0, time.monotonic()
