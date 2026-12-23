@@ -152,7 +152,8 @@ def work(t, phases):
         phases['call'] = None
         t.prompt(b'test call', 'call')
         t.link.sendall(b'{"quiet": true}\n')  # Background work may go on after the reply.
-        t.event('quiet')
+        if not t.event('quiet', 130)['done']:
+            t.problems.append('call: subagents were still running after 2 minutes')
         phases['call'] = t.phase()
         t.rest(1.5)
         phases['idle after call'] = t.phase()

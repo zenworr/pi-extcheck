@@ -3,7 +3,7 @@
 Finds out what a Pi extension costs before you live with it.
 
 ```sh
-pi-extcheck ./my-extension.ts                 # about 15 seconds
+pi-extcheck ./my-extension.ts                 # about 20 seconds
 pi-extcheck ./my-package --against ./old      # compare with an earlier version
 pi-extcheck ./my-extension.ts --bench huge    # timing in a 4.1 GB session, a few minutes
 ```
@@ -16,6 +16,14 @@ An empty `turn_end` handler makes Pi copy the whole session after every reply. I
 
 The default check counts how often Pi goes through the session's history, with and without the extension. One extra pass per reply is a finding at any speed, which is why it only needs a small session.
 
+Commands and tools don't run by default. `--call` runs one tool of the extension, still inside the sandbox. Subagents in the same process get a scripted model, so nothing is sent or paid for:
+
+```sh
+pi-extcheck ./my-agents --call 'Agent {"description":"test","prompt":"say hi"}' --times 64
+```
+
+It then also reports the longest freeze, and redraws that go on after the work is done.
+
 `npm:NAME` checks a published package. Its install scripts don't run.
 
 The cost in a 4 GB session is an estimate from a 16,000-entry one. For four popular packages, it was within a factor of two of what `--bench huge` measured. Under 100 ms per reply is a warning, not a problem.
@@ -27,7 +35,7 @@ The cost in a 4 GB session is an estimate from a 16,000-entry one. For four popu
 | Extra passes over the history or session file, with the lines that cause them and the cost in a 4 GB session | Handlers that repeatedly take over 100 ms | History read once at startup |
 | Work that grows with the length of the session | Synchronous file access while typing or streaming | Added prompt and tool size, a warning above 20,000 characters |
 | Code that keeps Pi busy while you type or a reply streams | Handlers that multiply after reloads | Network attempts |
-| Earlier parts of the conversation changed between requests, which limits prompt caching | Slow loading and quitting, programs started for every reply | |
+| Earlier parts of the conversation changed between requests, which limits prompt caching | Slow loading and quitting, programs started for every reply, constant redraws while idle, long freezes in a called tool | Time added to every start |
 | Timers and listeners left behind on every reload | | |
 | Errors, crashes and hangs | | |
 
@@ -39,9 +47,9 @@ If the extension changes what the test does, for example by blocking Bash, the r
 
 ## What a clean result doesn't mean
 
-- **Commands and tools aren't run**, because they could delete or publish something. The report lists them, along with events that never happened. If the extension replaces Bash, its version does run.
+- **Commands and tools aren't run unless you name one with `--call`**, because they could delete or publish something. The report lists them, along with events that never happened. If the extension replaces Bash, its version does run.
 - **It doesn't judge whether the extension does its job.** It says nothing about correctness or security.
-- **It tests the extension alone.** It doesn't cover your other extensions, subagents, compaction or a load of 1,000 agents.
+- **It tests the extension alone.** It doesn't cover your other extensions, compaction, open viewers and dialogs, or a load of 1,000 agents.
 
 ## Safety
 
@@ -51,4 +59,4 @@ The extension runs without network access, in its own process and mount namespac
 
 Linux with unprivileged user namespaces, Python 3.11 or newer and Pi 1.11. It counts by patching Pi's internals. If one is missing after a Pi update, it stops with an error. It can't notice a new expensive path in Pi, so review `HISTORY` in `pi-extcheck` and `lib/probe.ts` for each new minor version.
 
-`test/run.py` runs it on 37 small extensions with a known result, and on a few package layouts. It takes about seven minutes.
+`test/run.py` runs it on 42 small extensions with a known result, and on a few package layouts. It takes about twelve minutes.

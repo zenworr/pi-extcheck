@@ -14,7 +14,7 @@ HISTORY = {
     'getEntries': 'copies the list of all entries',
     'getTree': 'builds the tree of all entries',
     'getChildren': 'searches all entries',
-    'readSession': 'opens the session file',
+    'readSession': 'reads the session file',
 }
 ADVICE = {
     'gate:turn_end': 'Just listening for turn_end makes Pi do this. Use message_end (role "assistant") unless you need saved entry IDs, entries or continue.',
@@ -204,7 +204,7 @@ def run(work, name, extensions, session, plain=False, heap=None, drop=None, tmp=
     (box / 'spec.json').write_text(json.dumps(spec))
     binds = dict.fromkeys([*PI['binds'], str(LIB), *(b for e in extensions for b in e['binds'])])
     writable = [str(session.parent), *([str(tmp)] if tmp else [])]
-    limit = 900 if heap else 240
+    limit = 900 if heap else 400 if call else 240
     command = ['unshare', '--user', '--map-root-user', '--mount', '--net', '--pid', '--ipc', '--uts', '--fork', '--kill-child',
                'bash', str(LIB / 'sandbox.sh'), str(room), *binds, '--rw', *writable, '--', sys.executable if sys.executable.startswith('/usr/') else '/usr/bin/python3',
                '-I', str(LIB / 'driver.py')]
@@ -274,32 +274,41 @@ def judge(report, target, against, base, mine, small):
     ops = lambda run_, phase: run_.get(phase, {}).get('ops', {})
     outside = lambda key: not key.endswith(' <- pi')
 
-    def passes(phase):
-        """Full passes over the history that the extension causes itself, minus those the old version had."""
+    # A tool's work can end in any of these phases, so compare versions on their sum.
+    late = ('call', 'idle after call') if against and 'call' in phases and 'call' in stock else ()
+    # With many subagents, the last ones can finish during the next phase.
+    agents = any(phases[p]['subagents'] for p in late if p in phases)
+    late += ('resize',) if agents else ()
+    together = lambda phase: () if phase in late[1:] else late if phase in late else (phase,)
+
+    def history(run_, phase):
+        """How often each place goes through the history."""
         out = {}
-        before, places = {}, {}
-        place = lambda cause: re.sub(r':\d+', '', label(cause))
-        # How often a tool's own work repeats depends on timing.
-        slack = 1.5 if 'call' in stock and phase in ('call', 'idle after call', 'resize') else 1
-        # Work of a tool can end in any of these phases.
-        late = ('call', 'idle after call', 'resize')
-        for key, n in (item for p in (late if against and 'call' in stock and phase in late else (phase,)) for item in ops(stock, p).items()):
-            method, cause = key.split(' <- ', 1)
-            if method in HISTORY and outside(key):
-                before[method] = before.get(method, 0) + n
-                places[method, place(cause)] = places.get((method, place(cause)), 0) + n
-        for key, n in ops(phases, phase).items():
-            method, cause = key.split(' <- ', 1)
-            if method in HISTORY and outside(key):
-                out.setdefault(cause, {})[method] = n
-        for method, n in before.items():  # Line numbers move between versions, so compare totals.
-            total = sum(m.get(method, 0) for m in out.values())
-            for cause, m in out.items():
-                same = sum(k.get(method, 0) for c, k in out.items() if place(c) == place(cause))
-                if total <= slack * n or same <= slack * places.get((method, place(cause)), 0):
-                    m[method] = 0
-        out = {c: {k: n for k, n in m.items() if n} for c, m in out.items()}
-        return {c: m for c, m in out.items() if m}
+        for p in together(phase):
+            for key, n in ops(run_, p).items():
+                method, cause = key.split(' <- ', 1)
+                if method in HISTORY and outside(key):
+                    out[method, cause] = out.get((method, cause), 0) + n
+        return out
+
+    def passes(phase):
+        """What the extension causes itself, minus what the old version did: {cause: {method: count}}."""
+        out, new, old = {}, history(phases, phase), history(stock, phase)
+        place = lambda cause: re.sub(r':\d+', '', label(cause))  # Line numbers move between versions.
+        # The same animation can draw one frame more. Far more frames are a change of their own.
+        drawn = [sum(r[p]['frames'] for p in together(phase) if p in r) for r in (stock, phases)]
+        ratio = max(1, drawn[1] / drawn[0] if drawn[0] and drawn[1] <= 1.5 * drawn[0] else 1)
+        if agents and phase in late:  # Finished subagents wake the agent more or less often, by chance. Compare the work per request.
+            asked = [max(1, sum(r[p]['requests'] for p in late if p in r)) for r in (stock, phases)]
+            ratio = max(ratio, 1.1 * min(2, asked[1] / asked[0]), 1.1)
+        total = lambda table, method, where=None: sum(n for (m, c), n in table.items() if m == method and where in (None, place(c)))
+        for (method, cause), n in new.items():
+            extra = total(new, method) - ratio * total(old, method)
+            here = total(new, method, place(cause))
+            extra = min(extra, here - ratio * total(old, method, place(cause)))
+            if extra > .01:
+                out.setdefault(cause, {})[method] = max(1, round(n * extra / here))
+        return out
 
     causes = {}
     for phase in PER_TURN:
@@ -308,9 +317,14 @@ def judge(report, target, against, base, mine, small):
     if causes:
         # Time spent in these passes, scaled to the 4 GB session of --bench huge. Good to about a factor of two.
         def cost(phase):
-            return sum(phases.get(phase, {}).get('cost', {}).get(c, 0) for c in causes) * HUGE / LONG
-        replies = [cost(p) for p in ('reply', 'stream', 'reply after reload') if p in phases]
-        prices = dict(reply=statistics.median(replies) if replies else 0, tools=cost('tools'), typing=cost('typing'), resize=cost('resize'), idle=cost('idle'), **{'idle after call': cost('idle after call')}, call=cost('call'))
+            """Only the part that is new."""
+            total, counts = 0, history(phases, phase)
+            for cause, where in causes.items():
+                if phase in where:
+                    part = max(n / counts[method, cause] for method, n in where[phase].items())
+                    total += min(1, part) * sum(phases[p]['cost'].get(cause, 0) for p in together(phase) if p in phases)
+            return total * HUGE / LONG
+        prices = dict(reply=statistics.mean((cost('reply'), cost('reply after reload'))), stream=cost('stream'), tools=cost('tools'), typing=cost('typing'), resize=cost('resize'), idle=cost('idle'), **{'idle after call': cost('idle after call')}, call=cost('call'))
         opened = any('readSession' in m for where in causes.values() for m in where.values())
         ranked = sorted(causes, key=lambda c: -max(phases[p].get('cost', {}).get(c, 0) for p in causes[c]))
         phase = next(p for p in PER_TURN if any(p in causes[c] for c in ranked))
@@ -318,7 +332,7 @@ def judge(report, target, against, base, mine, small):
         serious = opened or max(ms / 4 if p == 'tools' else ms for p, ms in prices.items()) >= 100  # That reply has 4 turns.
         about = lambda ms: f'{float(f"{ms:.1g}"):,.0f} ms'
         details = ['Reads the whole session file' if opened else 'In a 4 GB session with 467,000 entries this takes roughly ' + ', '.join(
-            f'{about(prices[p])} {WHEN[p][1]}' for p in prices if p in (phase, worst) or prices[p] >= 100) if prices[worst] >= 1 else 'Takes under 1 ms even in a 4 GB session']
+            f'{about(prices[p])} {WHEN[p][1]}' for p in prices if p in (phase, worst) or prices[p] >= 100 and (p != 'stream' or prices[p] > 2 * prices['reply'])) if prices[worst] >= 1 else 'Takes under 1 ms even in a 4 GB session']
         for cause in ranked[:6]:
             where = causes[cause]
             first = next(p for p in PER_TURN if p in where)
@@ -345,6 +359,8 @@ def judge(report, target, against, base, mine, small):
             report.add('warn' if n > 4 else 'note', f'Reads the whole session history {when} ({plural(n, "time")})', 'From ' + ', '.join(label(c) for c in list(found)[:3]))
     # Work without an extension on the stack, for example through a shared helper.
     for phase in PER_TURN:
+        if agents and phase in late:
+            continue  # Pi's own work for subagents varies too much.
         for method in HISTORY:
             n, usual = (ops(r, phase).get(f'{method} <- pi', 0) for r in (phases, stock))
             if n >= usual + 10 and n > 2 * usual and not causes:
@@ -400,10 +416,11 @@ def judge(report, target, against, base, mine, small):
         where = ', '.join(f'{busy[p]:.0f} ms {WHEN[p][1]}' for p in busy if busy[p] > 120)
         report.add('fail' if busy[worst] > 300 else 'warn', f'Keeps Pi busy {WHEN[worst][0]}', f'Extra time in which Pi cannot react: {where}')
     # Once can be the first compilation or a preload. Twice is what users get.
-    if 'call' in phases and 'call' in short:
-        old = stock.get('call', {}).get('freeze', 0)
-        freeze = phases['call']['freeze'] if old else min(p['call']['freeze'] for p in (phases, short))
-        if freeze > max(100, 1.5 * old):
+    if 'idle after call' in phases and 'idle after call' in short:
+        longest = lambda run_: max(run_[p]['freeze'] for p in ('call', 'idle after call') if p in run_) if 'call' in run_ else 0
+        old = longest(stock)
+        freeze = longest(phases) if old else min(longest(phases), longest(short))
+        if freeze > max(100, 1.5 * old) or freeze > 500 and freeze > old + 100:
             report.add('fail' if freeze > 500 else 'warn', f'Freezes Pi for {freeze:.0f} ms while its tool runs', f'The old version: {old:.0f} ms' if old else '')
         elif old > max(100, 1.5 * freeze):
             report.add('note', f'The longest freeze while its tool runs went from {old:.0f} to {freeze:.0f} ms')
@@ -509,9 +526,18 @@ def check(args, work, target, against, report):
             report.add('fail', 'Pi did not get through the test with this extension', f'Stopped at: {reached} ({name} session)', result['failed'],
                        'It may be waiting for input. Dialogs are not answered.' if 'waiting for settled' in result['failed'] else '')
             break
-    for problem in [p for p in dict.fromkeys(mine['problems'] + small['problems']) if p not in base['problems']]:
+    # Also when the old version has the same problem: what didn't run can't be compared.
+    for problem in dict.fromkeys(mine['problems'] + small['problems'] + base['problems']):
         report.add('unclear', 'The extension changed what the test does, so part of it was not measured', problem)
     judge(report, target, against, base, mine, small)
+    if args.call and mine['phases'].get('call'):
+        ran = [mine['phases'][p] for p in ('call', 'idle after call') if mine['phases'].get(p)]
+        agents = {s for p in ran for s in p['subagents']}
+        name, answer = args.call['name'], ' '.join(ran[0]['answer'].split())[:160]
+        if not agents and re.search('agent|delegat', name, re.I) and not any(p.startswith('call') for p in mine['problems']):
+            report.add('unclear', f'{name} started no subagent that this check could see', f'It answered: {answer}')
+        else:
+            report.add('note', f'{name} ran {plural(args.call["times"], "time")}' + (f' with {plural(len(agents), "subagent")}' if agents else ''), f'It answered: {answer}' if answer else '')
     if 'failed' not in mine and 'failed' not in small:
         launches(report, work, target, against, sessions)
     # Prove what a gate costs by taking away that one subscription.
@@ -680,4 +706,9 @@ def show(args, target, against, report, extra):
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except Exception:  # Exit code 1 would mean that the extension has a problem.
+        import traceback
+        traceback.print_exc()
+        raise SystemExit(3)

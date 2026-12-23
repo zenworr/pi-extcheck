@@ -17,6 +17,9 @@ EXPECT = {
     'programs': (0, ['Starts programs after every reply', '1 program for one reply', 'true from programs.ts:3'], 1),
     'redraws': (0, ['Keeps redrawing the screen while idle'], 1),
     'load': (0, ['to every start'], 1),
+    'clean-session-end': (0, [], 0),
+    'file-pieces': (1, ['reads the session file', 'file-pieces.ts:5'], 1),
+    'deltas': (1, ['while a reply streams', 'for one long reply'], 1),
     'boundary': (1, ['after every reply', 'boundary.ts:2', 'message_end', 'this work is gone'], 1),
     'settle': (1, ['after every reply', 'settle.ts:1', 'agent_settled'], 1),
     'footer': (1, ['after every reply', 'footer.ts:4'], 1),
@@ -25,8 +28,8 @@ EXPECT = {
     'render': (1, ['getEntries', 'render.ts:3'], 1),
     'walk': (1, ['Reads more entries as the session grows', 'walk.ts:4'], 1),
     'children': (0, ['getChildren', 'children.ts:2'], 1),
-    'file': (1, ['opens the session file', 'file.ts:3'], 1),
-    'file-async': (1, ['opens the session file', 'file-async.ts:3'], 1),
+    'file': (1, ['reads the session file', 'file.ts:3'], 1),
+    'file-async': (1, ['reads the session file', 'file-async.ts:3'], 1),
     'busy': (1, ['Keeps Pi busy while typing'], 1),
     'input': (1, ['Keeps Pi busy while typing'], 1),
     'updates': (1, ['Keeps Pi busy while a reply streams'], 1),
@@ -125,10 +128,43 @@ def tool(d):
     path = HERE / 'extensions/tool.ts'
     return (expect(call(path), 0) or expect(call(path, '--call', 'slow {"ms": 200}'), 0, 'Freezes Pi for 2')
             or expect(call(path, '--call', 'slow {"ms": 1}'), 0) or expect(call(path, '--call', 'slow {"ms": -1}'), 2, 'broken on purpose')
-            or expect(call(path, '--call', 'slow {"ms": 200}', '--times', '4'), 1, 'Freezes Pi'))
+            or expect(call(path, '--call', 'slow {"ms": 200}', '--times', '4'), 1, 'Freezes Pi')
+            or expect(call(path, '--call', 'slow {"ms": 700, "later": 4600}'), 1, 'Freezes Pi')
+            # What didn't run can't be compared, even if both versions fail.
+            or expect(call(path, '--against', path, '--call', 'slow {"ms": -1}'), 2, 'broken on purpose')
+            or expect(call(path, '--against', path, '--call', 'missing'), 2, 'not found')
+            or expect(call(path, '--call', 'agent'), 2, 'started no subagent'))
 
 
-PACKAGES = {f.__name__: f for f in (tool, spaces, dependencies, absent, against, bench)}
+def lookups(d):
+    """The check's own counting isn't a freeze."""
+    result = call(HERE / 'extensions/tool.ts', '--call', 'lookups', '--times', '12')
+    return expect(result, 0) or ('false freeze' if 'Freezes' in json.dumps(result[1]) else '')
+
+
+def compare(d):
+    """More history work is a regression. The same widget drawn once more isn't."""
+    for name, n, late in (('one', 1, 0), ('two', 2, 0), ('three', 3, 0), ('late', 1, 1)):
+        (d / f'{name}.ts').write_text(f"""export default pi => pi.registerTool({{ name: "probe", label: "p", description: "p", parameters: {{ type: "object", properties: {{}} }},
+          async execute(_i, _a, _s, _u, ctx) {{ for (let i = 0; i < {n}; i++) ctx.sessionManager.getTree();
+            if ({late}) setTimeout(() => ctx.sessionManager.getTree(), 4600); return {{ content: [{{ type: "text", text: "ok" }}], details: {{}} }}; }} }});""")
+    (d / 'widget.ts').write_text("""export default pi => { let timer;
+      pi.on("session_start", (_e, ctx) => { let n = 0; timer = setInterval(() => ctx.ui.setStatus("n", String(++n)), 240);
+        ctx.ui.setWidget("w", () => ({ render: () => [String(ctx.sessionManager.getBranch().length)], invalidate() {} })); });
+      pi.on("session_shutdown", () => clearInterval(timer)); };""")
+    more = 'Goes through the whole session history'
+    for new, old in (('three', 'two'), ('late', 'one')):
+        result = call(d / f'{new}.ts', '--against', d / f'{old}.ts', '--call', 'probe')
+        if more not in json.dumps(result[1]):
+            return f'{new} against {old}: {result}'
+    for name in ('two', 'widget', 'widget', 'widget'):
+        result = call(d / f'{name}.ts', '--against', d / f'{name}.ts', *(['--call', 'probe'] if name == 'two' else []))
+        if more in json.dumps(result[1]):
+            return f'{name} against itself: {result}'
+    return ''
+
+
+PACKAGES = {f.__name__: f for f in (tool, lookups, compare, spaces, dependencies, absent, against, bench)}
 
 
 names = sys.argv[1:] or [*EXPECT, *PACKAGES]

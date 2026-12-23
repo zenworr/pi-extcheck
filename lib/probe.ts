@@ -28,7 +28,7 @@ function start() {
   const send = (message: object) => socket.write(JSON.stringify(message) + "\n");
   const als = new AsyncLocalStorage<Active | string>();
   const fresh = () => ({ ops: {} as Counts, cost: {} as Counts, handlers: {} as Record<string, { n: number; slow: number[] }>,
-    broken: [] as string[], errors: [] as string[], network: {} as Counts, programs: {} as Counts, parts: {} as Counts, footprint: 0, active: 0, frames: 0, subagents: 0, freeze: 0 });
+    broken: [] as string[], errors: [] as string[], network: {} as Counts, programs: {} as Counts, parts: {} as Counts, footprint: 0, active: 0, frames: 0, subagents: [] as string[], requests: 0, freeze: 0, answer: "" });
   let row = fresh(), previous: string[] | undefined, previousRest = "";
   let turn = { scenario: "reply", requests: 0, tools: 0, failed: "" };
   const inventory = { loaded: [] as string[], events: [] as string[], commands: [] as string[], tools: [] as string[] };
@@ -93,23 +93,44 @@ function start() {
     };
 
     const files = fs as any;
+    // Opening the session is fine, and so is reading its end. Reading more than half of it counts.
     const isSession = (path: unknown) => String(path) === spec.session;
+    const opened = new Map<number, { by: string; bytes: number }>();
+    const read = (fd: number, bytes: number) => {
+      const file = opened.get(fd);
+      if (!file || !(bytes > 0)) return;
+      file.bytes += bytes;
+      if (file.bytes > fs.fstatSync(fd).size / 2) { count(row.ops, `readSession <- ${file.by}`); opened.delete(fd); }
+    };
+    const whole = (options: any) => !(options?.start > 0);
     for (const m of ["readFileSync", "readdirSync", "statSync", "writeFileSync", "appendFileSync", "openSync",
-      "readFile", "open", "createReadStream"]) {
+      "readFile", "createReadStream"]) {
       const original = files[m], sync = m.endsWith("Sync");
       files[m] = function (...args: any[]) {
-        const session = isSession(args[0]) && !m.startsWith("write") && !m.startsWith("append");
-        if (sync || session) { const by = frame(); if (by) count(row.ops, `${session ? "readSession" : m} <- ${by}`); }
-        return original.apply(this, args);
+        const session = m.startsWith("read") && isSession(args[0]) || m === "createReadStream" && isSession(args[0]) && whole(args[1]);
+        const by = sync || session ? frame() : undefined;
+        if (by) count(row.ops, `${session ? "readSession" : m} <- ${by}`);
+        const result = original.apply(this, args);
+        if (m === "openSync") { opened.delete(result); if (by && isSession(args[0])) opened.set(result, { by, bytes: 0 }); }
+        return result;
       };
     }
-    for (const m of ["readFile", "open"]) {
-      const original = files.promises[m];
-      files.promises[m] = function (...args: any[]) {
-        if (isSession(args[0])) { const by = frame(); if (by) count(row.ops, `readSession <- ${by}`); }
-        return original.apply(this, args);
-      };
-    }
+    const { open, readSync, read: readAsync } = files;
+    files.open = function (...args: any[]) {
+      const by = isSession(args[0]) ? frame() : undefined, done = args.pop();
+      return open.call(this, ...args, (error: unknown, fd: number) => { opened.delete(fd); if (by && !error) opened.set(fd, { by, bytes: 0 }); done(error, fd); });
+    };
+    files.readSync = function (...args: any[]) { const bytes = readSync.apply(this, args); read(args[0], bytes); return bytes; };
+    files.read = Object.assign(function (this: unknown, ...args: any[]) {
+      const done = args.pop();
+      return readAsync.call(this, ...args, (error: unknown, bytes: number, buffer: unknown) => { read(args[0], bytes); done(error, bytes, buffer); });
+    }, {});
+    for (const symbol of Object.getOwnPropertySymbols(readAsync)) Object.defineProperty(files.read, symbol, Object.getOwnPropertyDescriptor(readAsync, symbol)!);
+    const promised = files.promises.readFile;
+    files.promises.readFile = function (...args: any[]) {
+      if (isSession(args[0])) { const by = frame(); if (by) count(row.ops, `readSession <- ${by}`); }
+      return promised.apply(this, args);
+    };
     for (const m of ["setTimeout", "setInterval"] as const) {
       const original = globalThis[m] as any;
       const tracked = (...args: any[]) => {
@@ -246,7 +267,7 @@ function start() {
     provider[m] = function (model: unknown, context: any, options: any) {
       lastRequest = performance.now();
       if (options?.sessionId && options.sessionId !== main) {
-        row.subagents++;
+        if (!row.subagents.includes(options.sessionId)) row.subagents.push(options.sessionId);
         const worked = context.messages.some((message: any) => message.role === "toolResult");
         delegate.setResponses([worked ? reply("The subagent reports several words. ".repeat(23)) : reply(fauxToolCall("bash", { command: "echo ok" }), { stopReason: "toolUse" })]);
         return (delegate.provider as any)[m](model, context, options);
@@ -257,6 +278,7 @@ function start() {
   function script() {
     const say = (message: any) => async (context: any, options: any, _state: unknown, model: unknown) => {
       turn.requests++;
+      row.requests++;
       const request = { messages: context.messages };
       const payload = await options?.onPayload?.(request, model) ?? request;
       if (!spec.plain) inspect(payload);
@@ -279,8 +301,8 @@ function start() {
   process.on("unhandledRejection", reason => { row.errors.push(`unhandled rejection: ${String((reason as any)?.stack ?? reason).slice(0, 400)}`); });
   process.on("exit", () => { writeFile(spec.exit, JSON.stringify(row.errors)); });
   // The longest time in which nothing else could run. monitorEventLoopDelay misses some.
-  let freeze = 0, tick = performance.now();
-  const beat = () => { const now = performance.now(); freeze = Math.max(freeze, now - tick - 5); tick = now; };
+  let freeze = 0, tick = performance.now(), spent = 0;
+  const beat = () => { const now = performance.now(); freeze = Math.max(freeze, now - tick - 5 - (overhead - spent)); tick = now; spent = overhead; };
   if (!spec.plain) every(beat, 5).unref();
   let input = "", load = performance.eventLoopUtilization(), charged = 0;
   socket.on("data", async data => {
@@ -290,9 +312,9 @@ function start() {
     for (const line of lines) {
       const { scenario, sample, quiet } = JSON.parse(line);
       if (quiet) { // A subagent's reply takes two seconds.
-        for (const end = performance.now() + 40_000; performance.now() < end && performance.now() - lastRequest < 4_000;)
+        for (const end = performance.now() + 120_000; performance.now() < end && performance.now() - lastRequest < 4_000;)
           await new Promise(resolve => setTimeout(resolve, 100));
-        send({ event: "quiet" });
+        send({ event: "quiet", done: performance.now() - lastRequest >= 4_000 });
         continue;
       }
       if (scenario) {
@@ -320,8 +342,10 @@ function start() {
     // Pi can ask for the same frame twice.
     frame() { if (!drawn) { row.frames++; drawn = true; setImmediate(() => { drawn = false; }); } },
     tool(event: any) {
+      const text = (event.result?.content ?? []).map((c: any) => c.text ?? "").join(" ").slice(0, 200);
+      if (turn.scenario === "call") row.answer ||= text;
       if (!event.isError) turn.tools++;
-      else turn.failed ||= (event.result?.content ?? []).map((c: any) => c.text ?? "").join(" ").slice(0, 200);
+      else turn.failed ||= text;
     },
   };
 }
