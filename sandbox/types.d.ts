@@ -52,9 +52,10 @@ export interface Scenario {
   sizes?: [small: number, large: number] | [only: number];
   /** One line: what is larger at the large size. Needed for two sizes. */
   grows?: string;
-  /** The saved session Pi opens: a number of entries (default 2,000), "big" (583 MB), "huge" (4.1 GB), or a script run as
+  /** The saved session Pi opens: a number of entries (default 2,000, or 0 for a new one), "big" (583 MB), "huge" (4.1 GB), or a script run as
    * `node SCRIPT FILE SIZE` in the project directory. It has to record that directory as the session's cwd, and can also
-   * prepare the project, for example with git. */
+   * prepare the project, for example with git. Every run starts with fresh copies, but if an extension changes entries
+   * inside a session file over 50 MB, the next run sees that. */
   session?: number | "big" | "huge" | string;
   /** Files to create before Pi starts. Names start with project/, where Pi works, or agent/, its configuration directory.
    * Those that start with #! can be run. */
@@ -134,7 +135,7 @@ export interface Tools {
   /** A reply that stays open. Continue it with delta and finish, which wait until its session has processed them. */
   stream(name: string, options?: Envelope): Reply;
   /** More text, thinking, or a piece of a tool call's JSON. */
-  delta(name: string, piece: string | { thinking: string } | { tool: string; json: string }): Promise<void>;
+  delta(name: string, piece: string | { thinking: string } | { tool: string; json: string; mayFail?: boolean }): Promise<void>;
   finish(name: string, options?: { calls?: Reply[]; stopReason?: "stop" | "length" | "toolUse"; error?: string; usage?: Envelope["usage"] }): Promise<void>;
   /** Wait until this reply is cancelled, for example after pressing escape. */
   cancelled(name: string): Promise<void>;
@@ -148,15 +149,15 @@ export interface Tools {
   /** Submit a prompt or a command such as /compact, and wait until everything it caused is over. The reply has to end well.
    * Say so if it should end another way. */
   prompt(text: string, options?: { ends?: Ending }): Promise<void>;
-  /** Wait for a reply that no prompt asked for, for example after a shortcut. */
-  settle(options?: { ends?: Ending }): Promise<void>;
+  /** Wait for replies that no prompt asked for, for example after a shortcut. */
+  settle(options?: Within & { ends?: Ending }): Promise<void>;
   /** Wait for the next event of this type after Pi's extensions have handled it. Names are those of pi.on. Call it
-   * before the action that causes the event. Some events only exist if an extension listens. */
+   * before the action that causes the event. Some, such as turn_end, only happen if an extension listens. */
   event(type: string, options?: Within & { match?: (event: any, sessionId: string) => unknown; from?: Request["kind"] }): Promise<any>;
 
   // The terminal
-  /** Press a key, with the names of Pi's keybindings (down, escape, pageUp, ctrl+shift+x), or enter text. Waits for text
-   * drawn after it, and for text to disappear.
+  /** Press a key, with the names of Pi's keybindings (down, escape, pageUp, ctrl+shift+x), or enter text. Waits until
+   * text drawn after it is on the screen, and until other text is gone.
    * `fresh` needs text that no earlier press has shown, so that a redraw for another reason doesn't count.
    * It's on inside `measure`. Turn it off only if the same text has to appear again, and then use --prove. */
   press(key: string, options?: Within & { shows?: RegExp; gone?: RegExp; fresh?: boolean }): Promise<void>;
@@ -168,14 +169,16 @@ export interface Tools {
   gone(pattern: RegExp, options?: Within): Promise<void>;
   /** Wait for raw output, such as a notification, the title, a bell or an image. Finds each output once, also if it came before. */
   output(pattern: RegExp, options?: Within): Promise<void>;
+  /** What the screen shows once Pi has drawn what it knows by now, which takes up to 20 ms. */
   screen(): Promise<Screen>;
   /** The window starts with 128 columns and 38 rows. */
   resize(size: { columns?: number; rows?: number }): Promise<void>;
-  /** Quit with these keys once `run` is over. Default: ctrl+d. Without it, Pi quits by itself. */
+  /** Quit with these keys once `run` is over, such as t.leave("/my-quit", "enter"). Default: ctrl+d. Without it, Pi quits by itself. */
   leave(...keys: string[]): void;
 
   // Measuring
-  /** Repeat a step and time its key presses, or all of it if none of them waits for something. `clock` chooses one of the two.
+  /** Repeat a step and time its key presses until they show something, or all of it if it has none. If it also waits for
+   * something after a key, `clock` has to say what counts.
    * The first 3 repetitions don't count. Use { warmup: 0 } to measure the first use. */
   measure(name: string, times: number, step: (i: number) => Promise<unknown>, options?: { warmup?: number; clock?: "keys" | "step" }): Promise<void>;
   /** Type into the prompt ten times a second while the work goes on. The prompt needs the keyboard.

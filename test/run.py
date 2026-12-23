@@ -251,7 +251,8 @@ def scenario(d, check):
     scroll(1, 'stopped responding', list_copy(d, 'freeze'))
     scroll(1, 'stopped responding', list_copy(d, 'freeze-tool'))
     scroll(1, 'broken on purpose', list_copy(d, 'throws'))
-    scroll(3, 'replaced the session file', list_copy(d, 'link'))
+    scroll(0, '', list_copy(d, 'link'))  # The next run gets a fresh copy.
+    assert not (d / 'outside').exists()
 
 
 @group
@@ -300,9 +301,11 @@ def flows(d, check):
 @group
 def misuse(d, check):
     """Mistakes that would otherwise look like a pass."""
-    def flow(wanted, run, code=2, model='() => "Fine."', more=''):
+    def flow(wanted, run, code=2, model='() => "Fine."', more='', extension=''):
         place = d / f'flow-{len(list(d.iterdir()))}'
         shutil.copytree(HERE / 'scenarios/flows', place)
+        if extension:
+            (place / 'index.ts').write_text(f'export default (pi: any) => {{ {extension} }};')
         (place / 'extcheck/x.ts').write_text(f'export default {{ {more} model: {model}, async run(t) {{ {run} }} }};')
         player(check, 'x')(code, wanted, place)
     good = 'await t.prompt("hi"); t.check(true, "fine");'
@@ -328,6 +331,46 @@ def misuse(d, check):
     flow('builtin:nothing did not load beside', good, code=3, more='pi: { extensions: ["builtin:nothing"] },')
     flow('exited with code', good, code=1, more='pi: { flags: { nothing: true } },')
     flow('the window already has this size', good + 'await t.resize({ columns: 128 });')
+    streamed = 'const p = t.prompt("hi"); await t.delta("s", { tool: "TOOL", json: "{}" }); await t.finish("s"); await p; t.check(true, "");'
+    first = '({ turn }, t) => turn === 1 ? t.stream("s") : "Fine."'
+    flow('write_note failed', streamed.replace('TOOL', 'write_note'), model=first)
+    flow('nothing failed', streamed.replace('TOOL', 'nothing'), model=first)
+    flow('', streamed.replace('TOOL', 'nothing').replace('"{}"', '"{}", mayFail: true'), code=0, model=first)
+    slow = 'pi.registerShortcut("alt+j", { handler: async (ctx: any) => { ctx.ui.setWidget("ok", ["Started"]); await new Promise(r => setTimeout(r, 40)); BODY } });'
+    flow('SHORTCUT_FAILED', 'await t.press("alt+j", { shows: /Started/ }); await t.sleep(100);', code=1, extension=slow.replace('BODY', 'throw Error("SHORTCUT_FAILED");'))
+    flow('', 'await t.press("alt+j"); await t.settle(); t.check(true, "");', code=0, extension=slow.replace('BODY', 'pi.sendUserMessage("late");'))
+    flow('ended \\"unanswered\\"', 'const over = t.event("agent_settled"); await t.press("alt+s"); await over; await t.prompt("/seen", { ends: "well" }); t.check(true, "");')
+    flow('ended \\"error\\"', 'for (const i of [1, 2]) { const over = t.event("agent_settled"); await t.press("alt+s"); await over; } await t.settle(); t.check(true, "");',
+         model='({ turn }, t) => turn === 1 ? t.fail("no") : "Fine."')
+    flow('', 'const shell = t.prompt("!sleep 1"); await t.sees(/sleep 1/); await t.prompt("hi"); await shell; t.check(true, "");', code=0)
+    flow('', 'const seen = t.event("turn_end"); await t.prompt("hi"); await seen;', code=0, extension='pi.on("turn_end", () => {});', more='session: 0,')
+    flow('listens for turn_end', good, code=1, extension='pi.on("turn_end", () => {});')
+    flow('/Buildingdone/ on the screen', 'await t.press("alt+j", { shows: /Buildingdone/ });',
+         extension='pi.registerShortcut("alt+j", { handler: () => { process.stdout.write("\\x1b[3;1HBuilding\\x1b[5;1Hdone"); } });')
+    widget = 'let last = 0; pi.on("session_start", (_: any, ctx: any) => ctx.ui.setWidget("w", () => ({ invalidate() {}, render(w: number) { if (w !== last) { last = w; const end = Date.now() + 150; while (Date.now() < end); } return ["WIDGET " + w]; } })));'
+    turn = 'await t.resize({ columns: 92 }); await t.resize({ columns: 128 });'
+    flow('is too slow', f'await t.measure("resize", 3, async () => {{ {turn} }}, {{ warmup: 1 }});', code=1, extension=widget,
+         more='limits: { resize: { ms: 200, why: "it takes 300" } },')
+    flow('', 'await t.sees(/WIDGET/); await t.prompt("hi"); for (let i = 0; i < 4; i++) { const gone = t.gone(/WIDGET/, { within: 0.3 }).then(() => t.check(false, "it never left"), () => {}); ' + turn + ' await gone; }',
+         code=0, extension=widget)
+    flow('', 'const p = t.prompt("hi", { ends: "aborted" }); await p; t.check(true, "");', code=0, model='(_, t) => t.stream("s", { status: 429 })',
+         extension='pi.on("after_provider_response", (_: any, ctx: any) => ctx.abort());')
+    flow('', 'const p = t.prompt("hi", { ends: "error" }); await t.delta("s", { tool: "write_note", json: `{"te` }); await t.finish("s", { error: "gone" }); await p; t.check(true, "");',
+         code=0, model='(_, t) => t.stream("s")')
+    flow('', 'const p = t.prompt("/direct"); await t.delta("s", "x"); await t.finish("s"); await p; await t.sees(/direct x/);', code=0, model='({ kind }, t) => kind === "other" ? t.stream("s") : "No."',
+         extension='pi.registerCommand("direct", { handler: async (_: string, ctx: any) => { const a = await ctx.modelRegistry.complete(ctx.model, { messages: [{ role: "user", content: "q", timestamp: 1 }] },'
+                   ' { sessionId: ctx.sessionManager.getSessionId() }); ctx.ui.notify("direct " + a.content[0].text); } });')
+    flow('', 'await t.prompt("hi"); const { usage, stopReason } = last; t.check(usage.cost.total === 2 && stopReason === "length", JSON.stringify(last));', code=0,
+         model='(_, t) => { setTimeout(() => t.finish("s")); return t.stream("s", { usage: { input: 200_000 }, stopReason: "length" }); }',
+         more='pi: { models: [{ id: "paid", cost: { input: 10, output: 0, cacheRead: 0, cacheWrite: 0 } }] },',
+         extension='pi.on("message_end", ({ message }: any) => { if (message.role === "assistant") (globalThis as any).last = message; });')
+    flow('Add { clock: "step" }'.replace('"', '\\"'), 'await t.measure("m", 3, async i => { await t.press(String(i), { shows: /./ }); await t.sees(/./); });')
+    redact = 'pi.registerCommand("redact", { handler: async (_: string, ctx: any) => { const fs = await import("node:fs"), f = ctx.sessionManager.getSessionFile(), text = fs.readFileSync(f, "utf8");' \
+             ' ctx.ui.notify("found " + text.includes("sample 0")); fs.writeFileSync(f, text.replace("sample 0", "redacted")); } });'
+    flow('', 'await t.prompt("/redact"); await t.sees(/found true/); t.value("x", 1);', code=0, extension=redact)
+    flow('Keeps redrawing', 'if (t.size === 1) await t.prompt("/tick"); t.check(true, "");', code=0, more='sizes: [1, 2], grows: "x",',
+         extension='pi.registerCommand("tick", { handler: async (_: string, ctx: any) => { let n = 0; setInterval(() => ctx.ui.setStatus("n", String(++n)), 33); } });')
+    flow('', 'await t.press("ab"); await t.press("home"); await t.prompt("/seen"); await t.sees(/seen/); await t.resize({ columns: 45 }); await t.prompt("a prompt that is longer than the window is wide by now");', code=0)
 
 
 def main():

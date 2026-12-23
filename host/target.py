@@ -105,7 +105,9 @@ def find_extension(given, pi):
     entries = [path] if path.is_file() else declared_entries(path)
     roots = [package] if package else []
     for entry in entries:
-        roots += [f for f in imported(entry) if not any(f.is_relative_to(r) for r in roots)]
+        # A published package has no business outside its own directory. It could name your credentials.
+        if not (package and 'node_modules' in package.parts):
+            roots += [f for f in imported(entry) if not any(f.is_relative_to(r) for r in roots)]
     return Target(path, roots, outermost([*roots, *dependencies(package or path.parent)]), entries)
 
 

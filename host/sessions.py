@@ -38,6 +38,8 @@ def realistic_session(file, size, pi):
 
 @functools.cache
 def small_body(count):
+    if not count:
+        return ''
     model = dict(api='faux', provider='faux', model='bench',
                  usage=dict(input=1, output=1, cacheRead=0, cacheWrite=0, totalTokens=2,
                             cost=dict(input=0, output=0, cacheRead=0, cacheWrite=0, total=0)))
@@ -68,18 +70,39 @@ def small_entries(file, count):
     file.write_text(json.dumps(head) + '\n' + small_body(count))
 
 
-def rewind(file, length):
-    """Forgets what the last run appended. The extension could write here, so it could have left a link to another file."""
+def open_session(file, flags=os.O_RDONLY):
+    """What ran in the sandbox could write here, so it could have left a link to another file, or a pipe that never answers."""
     if file.parent.is_symlink():
         raise CheckFailed('the extension replaced the session directory')
     try:
-        fd = os.open(file, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(file, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as error:
         raise CheckFailed(f'the extension replaced the session file: {error.strerror}') from None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise CheckFailed('the extension replaced the session file')
+    return fd
+
+
+def rewind(file, length):
+    """Forgets what the last run appended."""
+    fd = open_session(file, os.O_WRONLY)
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size < length:
-            raise CheckFailed('the extension replaced or shortened the session file')
+        if os.fstat(fd).st_size < length:
+            raise CheckFailed('the extension shortened the session file')
         os.ftruncate(fd, length)
     finally:
         os.close(fd)
+
+
+def remove(path):
+    """Deletes a file or directory, also one that was made read-only. Never follows links."""
+    if path.is_symlink() or not path.is_dir():
+        path.unlink(missing_ok=True)
+        return
+    try:
+        shutil.rmtree(path)
+    except PermissionError:
+        for place, _, _ in os.walk(path):
+            os.chmod(place, 0o700)
+        shutil.rmtree(path)

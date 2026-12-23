@@ -1,5 +1,5 @@
 // The model provider. A script decides what each request gets. Nothing leaves the machine.
-import { createAssistantMessageEventStream, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemPrompt, getCurrentTools, ToolCallArgumentsStream } from "@earendil-works/pi-ai";
+import { calculateCost, createAssistantMessageEventStream, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemPrompt, getCurrentTools, ToolCallArgumentsStream } from "@earendil-works/pi-ai";
 import type { Counters } from "./counters.ts";
 
 /** Whose request it is: the session on the screen, a subagent, or none, such as a summary or an extension's own question. */
@@ -15,10 +15,10 @@ export interface Script {
   /** Messages from the driver that only this script understands. */
   commands: Record<string, (message: any) => unknown>;
   models?: object[];
-  /** Runs before the extensions load. */
-  before?(): unknown;
   answer(request: ModelRequest): Answer | Promise<Answer>;
   failed(error: unknown): void;
+  /** The model has asked for a tool, and nobody cancelled that. */
+  called?(call: { id: string; name: string }): void;
   /** A main request, as the extensions' hooks left it. */
   sent?(payload: any): void;
   /** The session on the screen has started, reloaded or been replaced. */
@@ -26,7 +26,7 @@ export interface Script {
   /** Pi and its extensions have finished handling an event. */
   handled(event: any, session: string, kind: Kind): void;
   /** Something was entered in the prompt. */
-  submitted?(work: Promise<unknown>): void;
+  submitted?(text: string, work: Promise<unknown>): void;
   settled?(aborted: boolean): void;
   /** What the script is waiting for, to explain a timeout. */
   waiting?(): string[];
@@ -34,11 +34,15 @@ export interface Script {
 }
 
 const TOKENS = { min: 4, max: 4 };
-const withUsage = (message: any, usage?: object) => {
-  if (!message || !usage) return message;
-  const all = { ...message.usage, ...usage };
-  return { ...message, usage: { ...all, totalTokens: (usage as any).totalTokens ?? all.input + all.output + all.cacheRead + all.cacheWrite } };
-};
+/** Marks requests that extensions make themselves. No session handles their events. */
+export const DIRECT = Symbol.for("pi-extcheck direct");
+function withUsage(message: any, model: any, given?: object) {
+  if (!message || !given) return message;
+  const usage: any = { ...message.usage, ...given };
+  usage.totalTokens = (given as any).totalTokens ?? usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+  usage.cost = calculateCost(model, { ...usage, cost: { ...usage.cost } });
+  return { ...message, usage };
+}
 
 export function createProvider(script: Script, counters: Counters, kindOf: (session: string) => Kind) {
   const options = { tokenSize: TOKENS, models: (script.models ?? [{}]).map((m: any) => ({ id: "bench", contextWindow: 1_000_000, ...m })) };
@@ -46,7 +50,7 @@ export function createProvider(script: Script, counters: Counters, kindOf: (sess
   const blank = (model: any) => ({ ...fauxAssistantMessage(""), content: [], api: model.api, provider: model.provider, model: model.id });
 
   async function respond(events: any, method: string, model: any, context: any, options: any = {}) {
-    const session = options.sessionId ?? "", kind = kindOf(session), { signal } = options;
+    const session = options.sessionId ?? "", kind = options[DIRECT] ? "other" : kindOf(session), { signal } = options;
     if (kind === "main") counters.row.requests++;
     // Real providers run the request hooks before the response hooks. The faux one does the opposite.
     const request = { messages: context.messages };
@@ -66,11 +70,12 @@ export function createProvider(script: Script, counters: Counters, kindOf: (sess
     }
     await options.onResponse?.({ status: answer.status ?? 200, headers: answer.headers ?? {} }, model);
     for (const event of answer.events ?? []) await options.onProviderStreamEvent?.(event, model);
-    if ("open" in answer) return answer.open(openReply(events, blank(model), signal, kind !== "other"));
+    if ("open" in answer) return answer.open(openReply(events, blank(model), signal, kind !== "other", answer, model, script.called));
+    if (!signal?.aborted) for (const block of answer.message.content) if (block.type === "toolCall") script.called?.(block);
     const faux = answer.slowly ? slow : fast;
     faux.setResponses([answer.message]);
     for await (const event of (faux.provider as any)[method](model, context, { ...options, onPayload: undefined, onResponse: undefined })) {
-      if (answer.usage) for (const field of ["partial", "message", "error"]) if (event[field]) event[field] = withUsage(event[field], answer.usage);
+      if (answer.usage) for (const field of ["partial", "message", "error"]) if (event[field]) event[field] = withUsage(event[field], model, answer.usage);
       events.push(event);
     }
   }
@@ -95,7 +100,7 @@ export type Piece = { text: string } | { thinking: string } | { tool: string; js
  * A reply that stays open. add and finish return once its session has processed them, so that a measurement can't miss
  * that work. `watched`: whether a session handles it. A summary goes straight to who asked for it.
  */
-function openReply(events: any, blank: any, signal: AbortSignal | undefined, watched: boolean) {
+function openReply(events: any, blank: any, signal: AbortSignal | undefined, watched: boolean, planned: Envelope & { stopReason?: string }, model: any, called?: (call: any) => void) {
   const content: any[] = [], waiting = { delta: [] as (() => void)[], end: [] as (() => void)[] };
   let last: { block: any; kind: "text" | "thinking" | "toolcall"; json: string; args?: ToolCallArgumentsStream } | undefined, over = false;
   const snapshot = (more = {}) => ({ ...blank, stopReason: "pending", ...more, content: content.map(block => ({ ...block })) });
@@ -103,8 +108,9 @@ function openReply(events: any, blank: any, signal: AbortSignal | undefined, wat
   const processed = (what: keyof typeof waiting) => watched ? new Promise<void>(resolve => waiting[what].push(resolve)) : Promise.resolve();
   const release = () => { for (const list of Object.values(waiting)) list.splice(0).forEach(resolve => resolve()); };
 
-  function close() {
+  function close(cut = false) {
     if (!last) return;
+    if (cut && last.kind === "toolcall") { last = undefined; return; }
     const { block, kind } = last;
     if (kind === "toolcall") block.arguments = JSON.parse(last.json || "{}");
     push(`${kind}_end`, kind === "toolcall" ? { toolCall: { ...block } } : { content: block[kind] });
@@ -141,18 +147,22 @@ function openReply(events: any, blank: any, signal: AbortSignal | undefined, wat
       return processed("delta");
     },
     /** `calls` follow what was streamed. */
-    finish({ calls = [], stopReason, error, usage }: { calls?: any[]; stopReason?: string; error?: string; usage?: object } = {}) {
+    finish({ calls = [], stopReason = planned.stopReason, error, usage = planned.usage }: { calls?: any[]; stopReason?: string; error?: string; usage?: object } = {}) {
       if (over) throw Error("the reply is already over");
-      close();
+      close(Boolean(error));
       for (const call of calls) {
         content.push(call);
         push("toolcall_start", {});
         push("toolcall_delta", { delta: JSON.stringify(call.arguments) });
         push("toolcall_end", { toolCall: { ...call } });
       }
-      const more = usage ? { usage: withUsage(blank, usage).usage } : {};
+      const more = usage ? { usage: withUsage(blank, model, usage).usage } : {};
       if (error) end("error", "error", { ...more, errorMessage: error });
-      else end("done", stopReason ?? (content.some(block => block.type === "toolCall") ? "toolUse" : "stop"), more);
+      else {
+        const asked = content.filter(block => block.type === "toolCall");
+        asked.forEach(call => called?.(call));
+        end("done", stopReason ?? (asked.length ? "toolUse" : "stop"), more);
+      }
       return processed("end");
     },
     handled(event: any) {
@@ -166,7 +176,8 @@ function openReply(events: any, blank: any, signal: AbortSignal | undefined, wat
     release();
   }
   events.push({ type: "start", partial: snapshot() });
-  signal?.addEventListener("abort", cancel, { once: true });
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener("abort", cancel, { once: true });
   return reply;
 }
 export type OpenReply = ReturnType<typeof openReply>;

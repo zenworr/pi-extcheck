@@ -5,6 +5,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from host import check, verdicts
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'sandbox'))
+from screen import Screen
 from host.bench import compare
 from host.findings import Report, Sources, Stop, new_errors, trouble
 from host.scenarios import Findings, Runner, Scenario, Session, count_work, mistakes, prove
@@ -203,7 +205,7 @@ def window(ops=None, cost=None, kind='key', samples=(2,) * 10):
 
 
 def played(*args, **fields):
-    return dict(result(phases=()), windows=dict(x=window(*args)), after=dict(frames=0), keysMissed=False) | fields
+    return dict(result(phases=()), windows=dict(x=window(*args)), outside=[], after=dict(frames=0), keysMissed=False) | fields
 
 
 class FakeRunner(Runner):
@@ -212,6 +214,7 @@ class FakeRunner(Runner):
     def __init__(self, answer, old=False, accept=(), trusted=True):
         self.scenario = Scenario('s', None, 'items', [1, 2], 0, {}, accept, None, [{}, {}], {}, False)
         self.report, self.answer, self.last, self.kinds, self.known_errors = Report(), answer, 1, None, []
+        self.pressed = set()
         self.findings = Findings(self.report, self.scenario, trusted)
         self.versions = {'new': target(), **({'old': target('old')} if old else {})}
         self.sources = Sources(*self.versions.values())
@@ -286,6 +289,50 @@ class Benchmark(unittest.TestCase):
         self.assertEqual(verdict([100] * 6, [101] * 6, [100] * 6), 'ok')
         self.assertEqual(verdict([100] * 6, [101] * 6, [150] * 6), 'slower')
         self.assertEqual(verdict([100, 160] * 3, [160, 100] * 3, [150] * 6), 'inconclusive')
+
+
+class ScreenRules(unittest.TestCase):
+    def after(self, *chunks, columns=20, rows=4):
+        screen = Screen(columns, rows)
+        for chunk in chunks:
+            screen.feed(chunk if isinstance(chunk, bytes) else chunk.encode())
+        return screen
+
+    def test_text_and_cursor(self):
+        self.assertEqual(self.after('one\r\ntwo\x1b[1;2HX\x1b[2;1H\x1b[2K!').text(), 'oXe\n!\n\n')
+        self.assertEqual(self.after('a\r\nb\r\nc\r\nd\r\ne').text(), 'b\nc\nd\ne', 'scrolls')
+        self.assertEqual(self.after('\x1b[?7l' + 'x' * 30).text().split('\n')[0], 'x' * 20, 'does not wrap')
+
+    def test_nobody_sees_half_a_frame(self):
+        screen = self.after('old', '\x1b[?2026h\x1b[2J\x1b[H', 'ne')
+        self.assertEqual(screen.text().strip(), 'old')
+        screen.feed(b'w\x1b[?2026l')
+        self.assertEqual(screen.text().strip(), 'new')
+
+    def test_marks_split_between_reads(self):
+        for data in ('\x1b[?2026h\x1b[2J\x1b[Hnew\x1b[?2026l'.encode(), 'ありがとう\x1b[31m red'.encode()):
+            whole = self.after(data).text()
+            for i in range(1, len(data)):
+                self.assertEqual(self.after(data[:i], data[i:]).text(), whole, i)
+
+    def test_wide_characters(self):
+        for text, column in (('你好', 4), ('⚠️', 2), ('1️⃣', 2), ('👍🏽', 2), ('🇩🇪', 2), ('👨‍👩‍👧', 2), ('é', 1), ('é', 1), ('한', 2)):
+            screen = self.after(text)
+            self.assertIn(text, screen.text())
+            self.assertEqual(screen.describe()['cursor']['column'], column, text)
+
+    def test_only_what_is_drawn_after_a_mark_is_new(self):
+        screen = self.after('one\r\ntwo')
+        since = screen.mark()
+        screen.feed(b'\x1b[1;1Hone')
+        screen.text()
+        self.assertTrue(screen.drawn(0, 0, since))
+        self.assertFalse(screen.drawn(1, 1, since))
+
+    def test_colours(self):
+        pieces = self.after('\x1b[1;38;2;255;0;0mred\x1b[0m \x1b[48;5;42mx').describe()['styled'][0]
+        self.assertEqual(pieces[0], [0, 'red', dict(bold=True, color='#ff0000')])
+        self.assertEqual(pieces[2], [4, 'x', dict(background='42')])
 
 
 class Files(unittest.TestCase):

@@ -1,11 +1,16 @@
 """What a person would see: a small terminal that keeps the characters, their colours and the cursor."""
-import re, unicodedata
+import codecs, re, unicodedata
 
 TOKEN = re.compile(r'\x1b\[([0-?]*)[ -/]*([@-~])|\x1b[\]_P^X].*?(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]|\x1b[^\[\]_P^X()]|[\r\n\b\t]|[^\x00-\x1f\x7f\x1b]+', re.S)
 UNFINISHED = re.compile(r'\x1b(?:\[[0-?]*[ -/]*|[\]_P^X](?:(?!\x07|\x1b\\).)*|[()])?$', re.S)
 FLAGS = {1: 'bold', 2: 'dim', 3: 'italic', 4: 'underline', 7: 'inverse', 9: 'strikethrough'}
 OFF = {22: ('bold', 'dim'), 23: ('italic',), 24: ('underline',), 27: ('inverse',), 29: ('strikethrough',), 39: ('color',), 49: ('background',)}
 PLAIN = {}
+FRAME_START, FRAME_END = b'\x1b[?2026h', b'\x1b[?2026l'
+
+
+def is_flag(c):
+    return '\U0001f1e6' <= c <= '\U0001f1ff'
 
 
 def width(c):
@@ -13,20 +18,40 @@ def width(c):
         return 1
     if unicodedata.combining(c) or c in '\u200b\u200d\ufe0e\ufe0f' or unicodedata.category(c) in ('Mn', 'Me', 'Cf'):
         return 0
-    return 2 if unicodedata.east_asian_width(c) in 'WF' else 1
+    return 2 if unicodedata.east_asian_width(c) in 'WF' or is_flag(c) else 1
 
 
 class Screen:
     def __init__(self, columns, rows):
         self.columns, self.rows, self.row, self.column = columns, rows, 0, 0
-        self.style, self.wrap, self.rest, self.pending = PLAIN, True, '', bytearray()
+        self.style, self.wrap, self.rest, self.decoder = PLAIN, True, '', codecs.getincrementaldecoder('utf-8')('replace')
+        self.pending, self.ready, self.clock, self.changes = bytearray(), 0, 0, [0] * rows
         self.cells = [self.blank() for _ in range(rows)]
 
     def blank(self):
         return [(' ', PLAIN)] * self.columns
 
+    def feed(self, chunk):
+        """Pi clears and draws in one go, between two marks. A person never sees half of that, so it waits here for the end."""
+        begin = max(0, len(self.pending) - len(FRAME_END))
+        self.pending += chunk
+        end = self.pending.rfind(FRAME_END, begin)
+        open_at = self.pending.find(FRAME_START, max(end, self.ready - len(FRAME_START), 0))
+        self.ready = open_at if open_at >= 0 else len(self.pending)
+
+    def mark(self):
+        """For `drawn`."""
+        self.draw()
+        self.clock += 1
+        return self.clock
+
+    def drawn(self, first, last, since):
+        """Whether something was written to one of these rows since a mark."""
+        return any(change >= since for change in self.changes[first:last + 1])
+
     def resize(self, columns, rows):
         self.draw()
+        self.changes = (self.changes + [0] * rows)[:rows]
         self.columns, self.rows = columns, rows
         self.cells = [(line + self.blank())[:columns] for line in self.cells[:rows]] + [self.blank() for _ in range(rows - len(self.cells))]
         self.row, self.column = min(self.row, rows - 1), min(self.column, columns - 1)
@@ -53,10 +78,11 @@ class Screen:
 
     def draw(self):
         """Works off what has arrived. Only when somebody looks, because it takes time."""
-        if not self.pending:
+        if not self.ready:
             return
-        data = self.rest + self.pending.decode(errors='replace')  # Pi writes whole frames, so characters are rarely cut.
-        self.pending = bytearray()
+        data = self.rest + self.decoder.decode(self.pending[:self.ready])
+        del self.pending[:self.ready]
+        self.ready = 0
         cut = UNFINISHED.search(data)
         self.rest, data = (data[cut.start():], data[:cut.start()]) if cut and len(data) - cut.start() < 100_000 else ('', data)
         for token in TOKEN.finditer(data):
@@ -80,15 +106,17 @@ class Screen:
             self.row += 1
         else:
             self.cells = self.cells[1:] + [self.blank()]
+            self.changes = [self.clock] * self.rows
 
     def put(self, text):
+        self.changes[self.row] = self.clock
         if text.isascii() and self.column + len(text) <= self.columns:
             self.cells[self.row][self.column:self.column + len(text)] = [(c, self.style) for c in text]
             self.column += len(text)
             return
         joined = False
         for c in text:
-            wide = 0 if joined else width(c)
+            wide = 0 if joined or self.extends(c) else width(c)
             joined = c == '\u200d'
             line = self.cells[self.row]
             if not wide:
@@ -96,6 +124,9 @@ class Screen:
                 while at and not line[at][0]:
                     at -= 1
                 line[at] = (line[at][0] + c, line[at][1])
+                if c == '\ufe0f' and at == self.column - 1 and self.column < self.columns:  # The emoji form is wide.
+                    line[self.column] = ('', self.style)
+                    self.column += 1
                 continue
             if self.column + wide > self.columns:
                 if not self.wrap:
@@ -104,10 +135,18 @@ class Screen:
                     self.column = 0
                     self.down()
                     line = self.cells[self.row]
+                    self.changes[self.row] = self.clock
             line[self.column] = (c, self.style)
             if wide == 2:
                 line[self.column + 1] = ('', self.style)
             self.column += wide
+
+    def extends(self, c):
+        """Skin tones, the second half of a flag, and Korean letters that join the one before."""
+        if not self.column or c < '\u1160':
+            return False
+        before = self.cells[self.row][max(0, self.column - 2)][0]
+        return '\U0001f3fb' <= c <= '\U0001f3ff' or '\u1160' <= c <= '\u11ff' or is_flag(c) and len(before) == 1 and is_flag(before)
 
     def control(self, given, final):
         if given[:1] in ('?', '>', '<', '='):
@@ -139,6 +178,7 @@ class Screen:
             self.erase(final, numbers[0])
 
     def erase(self, final, mode):
+        self.changes[self.row] = self.clock
         line, blank = self.cells[self.row], self.blank()
         if mode in (0, 1):
             keep_left = mode == 0
@@ -148,6 +188,7 @@ class Screen:
             others = range(self.rows) if final == 'J' else (self.row,)
         for row in others:
             self.cells[row] = self.blank()
+            self.changes[row] = self.clock
 
     def paint(self, given):
         """Colours are a number of the palette, such as "42", or "#rrggbb"."""

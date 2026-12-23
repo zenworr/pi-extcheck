@@ -21,7 +21,7 @@ result.json, from driver.py. Every field is always there:
   inventory    loaded files, commands, tools, and events that never happened
   phases       check: what was counted in each phase, see Row in counters.ts
   metrics      bench and launch: milliseconds, and memory in MiB
-  windows      scenario: each measurement. after: what was counted once it was over. keysMissed: --prove worked
+  windows      scenario: each measurement. outside: what was counted beside them. after: what was counted once it was over. keysMissed: --prove worked
   description  describe: the scenario without its functions
   quit         seconds
 """

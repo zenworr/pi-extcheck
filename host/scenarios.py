@@ -1,17 +1,19 @@
 """Plays the scenarios an extension brings, first to count work, then in rounds to measure time."""
-import json, shutil, statistics, sys
+import json, os, shutil, statistics, sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import verdicts
-from .findings import (NOTICEABLE_MS, Sources, Stop, about, added_passes, cost_in_huge_session, history, new_errors, plural, reads_file,
+from .findings import (NOTICEABLE_MS, Sources, Stop, about, added_passes, cost_in_huge_session, history, new_errors, passes_of, plural, reads_file,
                        stop_if, trouble)
 from .sandbox import COMPILED, shortage
-from .sessions import HUGE_ENTRIES, HUGE_HEAP_MIB, SIZES, project_of, realistic_session, rewind, session_file, small_entries
+from .sessions import HUGE_ENTRIES, HUGE_HEAP_MIB, SIZES, open_session, project_of, realistic_session, remove, rewind, session_file, small_entries
 from .target import CheckFailed, exposes_home, find_extension
 
 DEFAULT_ENTRIES = 2000
+COPIED = 50_000_000  # Bytes. Larger sessions are only rewound.
+REST = 'the rest of the scenario'
 
 
 def discover(target, given=None):
@@ -147,12 +149,17 @@ class Session:
 
     @staticmethod
     def of(file):
-        with open(file, 'rb') as f:
-            project = json.loads(f.readline()).get('cwd')
+        with open(open_session(file), 'rb') as f:
+            try:
+                project, lines = json.loads(f.readline()).get('cwd'), 1
+            except (ValueError, AttributeError):
+                raise Stop('unclear', 'The scenario is not valid', 'The session script did not write a session') from None
+            length = os.fstat(f.fileno()).st_size
+            if length <= COPIED:
+                lines += f.read().count(b'\n')
         if project != str(project_of(file)):
             raise Stop('unclear', 'The scenario is not valid', 'The session script must record its working directory as the cwd of the session')
-        length = file.stat().st_size
-        return Session(file, length, HUGE_ENTRIES if length > 50_000_000 else file.read_bytes().count(b'\n'))
+        return Session(file, length, HUGE_ENTRIES if length > COPIED else lines)
 
 
 class Runner:
@@ -162,7 +169,7 @@ class Runner:
         self.sandbox, self.scenario, self.findings = sandbox, scenario, findings
         self.versions = {'new': target, **({'old': against} if against else {})}
         self.sources, self.known_errors = Sources(target, against), []
-        self.last, self.kinds = len(scenario.sizes) - 1, None
+        self.last, self.kinds, self.pressed = len(scenario.sizes) - 1, None, set()  # pressed: measurements with keys
         self.place = sandbox.work / 'scenarios' / scenario.name
         self.caches = [self.place / f'cache-{i}' for i in range(len(scenario.sizes))]
         for cache in self.caches:
@@ -181,10 +188,18 @@ class Runner:
                 raise Stop('unclear', 'The scenario is not valid', f'There is no session script {kind}')
             if failed := self.sandbox.run('session', file, scenario=str(self.scenario.file), script=str(script), size=size)['failed']:
                 raise Stop('unclear', 'The session could not be created', failed)
-        # Runs start with what the script left, but the session itself can be too large to copy.
+        session = Session.of(file)  # Also makes sure that the directory is no link.
+        # Every run starts with what the script left. Only a large session is too slow to copy.
         for place in (project_of(file), file.parent):
-            shutil.copytree(place, self.template(place), symlinks=True, ignore=lambda _, names: {file.name} & set(names) if place == file.parent else ())
-        return Session.of(file)
+            self.copy(place, self.template(place), {file.name} if place == file.parent and session.length > COPIED else set())
+        return session
+
+    @staticmethod
+    def copy(source, target, without=frozenset()):
+        try:
+            shutil.copytree(source, target, symlinks=True, dirs_exist_ok=True, ignore=lambda _, names: without & set(names))
+        except (shutil.Error, OSError) as error:
+            raise Stop('unclear', 'The session script left files that cannot be copied', str(error)[:300]) from None
 
     @staticmethod
     def template(place):
@@ -193,13 +208,16 @@ class Runner:
     def clean(self, index):
         """Forgets what the last run left behind. Only compiled code stays."""
         session, file = self.sessions[index], self.sessions[index].file
-        rewind(file, session.length)
-        for place, keep in ((project_of(file), ()), (file.parent, {file.name}), (file.parents[1], {file.parent.name}), (self.caches[index], COMPILED)):
+        large = session.length > COPIED
+        if large:
+            rewind(file, session.length)
+        kept = [(project_of(file), ()), (file.parents[1], {file.parent.name} if large else ()), (self.caches[index], COMPILED)]
+        for place, keep in kept + [(file.parent, {file.name})] * large:
             for item in place.iterdir():
                 if item.name not in keep:
-                    shutil.rmtree(item) if item.is_dir() and not item.is_symlink() else item.unlink()
+                    remove(item)
         for place in (project_of(file), file.parent):
-            shutil.copytree(self.template(place), place, symlinks=True, dirs_exist_ok=True)
+            self.copy(self.template(place), place)
 
     def run(self, index, extensions, **options):
         self.clean(index)
@@ -220,6 +238,7 @@ class Runner:
         return result
 
     def require_same_measurements(self, windows):
+        self.pressed |= {name for name, window in windows.items() if window.get('pressed')}
         kinds = {name: window['kind'] for name, window in windows.items() if window['samples']}
         self.kinds = kinds if self.kinds is None else self.kinds
         if different := set(self.kinds.items()) ^ set(kinds.items()) or set(windows) - set(kinds):
@@ -256,9 +275,31 @@ def count_work(runner):
             judge_history(runner, name, window, reference)
             if runner.last:
                 judge_reads(runner, name, window, small['windows'][name], reference)
-    frames = min(run['after']['frames'] for run in (large, small))
-    if frames > 2 + (old['after']['frames'] if old else 0):
+    judge_rest(runner, large['outside'], old['outside'] if old else [])
+    frames = max(run['after']['frames'] for run in counted)
+    if frames > 3 + (old['after']['frames'] if old else 0):
         runner.findings.add('warn', 'Keeps redrawing the screen after the scenario', f'{frames} redraws in half a second')
+
+
+def judge_rest(runner, rows, old):
+    """History passes outside of measurements. Reading it once, to open something, can be fine, so only a pass that Pi makes for a listener is a problem."""
+    findings, sources = runner.findings, runner.sources
+    counted, before = ({key: sum(h.get(key, 0) for h in tables) for key in {k for h in tables for k in h}}
+                       for tables in ([history(row['ops']) for row in side] for side in (rows, old)))
+    spent = {}
+    for row in rows:
+        for cause, ms in row['cost'].items():
+            spent[cause] = spent.get(cause, 0) + ms
+    added = added_passes(counted, before, sources, 1.1 if old else 1)
+    for cause, methods in added.items():
+        times = max(methods.values())
+        cost = cost_in_huge_session({cause: methods}, counted, spent, max(DEFAULT_ENTRIES, runner.sessions[runner.last].entries)) / times
+        work = passes_of(runner.versions['new'], sources, cause, methods, 'in all')
+        where, price = f'Goes through the whole session history in {REST}', f'In a 4 GB session roughly {about(cost)} each time'
+        if excuse := findings.excuse(sources.short(cause)):
+            findings.add('note', f'Accepted history passes in {REST}', work, excuse['why'])
+        else:
+            findings.add('fail' if cause.startswith('gate:') and cost >= NOTICEABLE_MS else 'warn', where, price, work)
 
 
 def repetitions(window):
@@ -284,7 +325,7 @@ def judge_history(runner, name, window, old):
         findings.add('note', f'Accepted history passes during "{name}"', *places, why)
     if not added:
         return
-    entries = runner.sessions[runner.last].entries
+    entries = max(DEFAULT_ENTRIES, runner.sessions[runner.last].entries)  # From a tiny session, the estimate would mean nothing.
     cost = cost_in_huge_session(added, counted, window['work']['cost'], entries) / repetitions(window)
     findings.add('fail' if reads_file(added) or cost >= NOTICEABLE_MS else 'warn', f'Goes through the whole session history during "{name}"',
                  'Reads the whole session file' if reads_file(added)
@@ -318,14 +359,14 @@ def prove(runner, table):
     without = runner.run(runner.last, [])
     expect('the extension is missing', bool(without['failed'] or without['problems']) and not without['exhausted'])
     for name, measured in table.items():
-        if measured.kind == 'key':
+        if measured.kind == 'key' or name in runner.pressed:
             silent = runner.run(runner.last, [runner.versions['new']], swallowKeys=name)
             # Another failure proves nothing about these keys, and neither does one the scenario ignores.
             expect(f'the keys in "{name}" do nothing', silent['keysMissed'] and bool(silent['failed'] or silent['problems']))
     # Slow down redraws at the large size only, by a bit more than the limits allow.
     rule = 'growthMs' if runner.last else 'ms'
     budgets = {name: limits.get(name, {}).get(rule, verdicts.GROWTH_MS if runner.last else None)
-               for name, measured in table.items() if measured.kind in ('key', 'typing')}
+               for name, measured in table.items() if measured.kind in ('key', 'typing') or name in runner.pressed}
     budgets = {name: ms for name, ms in budgets.items() if ms is not None}
     if budgets:
         try:

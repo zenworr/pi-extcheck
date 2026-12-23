@@ -1,5 +1,5 @@
 """Does what a scenario inside Pi asks for: presses keys, watches the screen, and types in between."""
-import re
+import re, select
 from driver import (BACKSPACE, CLEAR_INPUT, PAGE_UP, SCROLL_TO_END, Failed, Frozen, now, regex, require_life)
 from screen import Screen
 
@@ -33,8 +33,12 @@ class Typing:
     def finish(self, t):
         self.catch_up()
         if t.width != self.width:
-            t.resize()
+            t.change_size(self.width, t.rows)
         return dict(samples=self.edits, scrolls=self.scrolls, longest=self.edits + self.resizes + self.scrolls + self.delays)
+
+
+def name_of(pattern):
+    return pattern['source'], pattern['flags']
 
 
 class Wait:
@@ -123,25 +127,33 @@ class Stage:
             wait.used, wait.check = self.t.used(), min(wait.end, now() + 3)
 
     def drawn(self, pattern, fresh):
-        """Text that is drawn from now on."""
-        rx, output = regex(pattern), bytearray()
-        def look(chunk):
-            nonlocal output
-            output += chunk
-            found = next((m[0] for m in rx.finditer(self.t.plain(output)) if not fresh or m[0] not in self.shown), None)
-            if found is not None:
-                self.shown.add(found)
-            return found is not None
+        """Text on the screen, if it is drawn from now on."""
+        rx, screen, since = regex(pattern), self.t.screen, self.t.screen.mark()
+        def look(_):
+            text = screen.text()
+            for m in rx.finditer(text):
+                first = text.count('\n', 0, m.start())
+                if screen.drawn(first, first + m[0].count('\n'), since) and not (fresh and m[0] in self.shown):
+                    self.shown.add(m[0])
+                    self.seen.add(name_of(pattern))
+                    return True
+            return False
         return look
 
     def visible(self, pattern, wanted=True):
         rx = regex(pattern)
-        return lambda _=b'': bool(rx.search(self.t.screen.text())) == wanted
+        def look(_=b''):
+            found = bool(rx.search(self.t.screen.text()))
+            if found:
+                self.seen.add(name_of(pattern))
+            return found == wanted
+        return look
 
     # What a scenario can ask for
 
     def do_prompt(self, _, text):
-        self.t.fill_prompt(text, self.patience, paste=True)  # Typing would open completions, and they take the enter key.
+        # Typing would open completions, and they take the enter key. The probe compares what Pi gets.
+        self.t.write(f'\x05\x15\x1b[200~{text}\x1b[201~'.encode())
         self.t.write(b'\r')
         return {}
 
@@ -160,27 +172,26 @@ class Stage:
             left[:] = [look for look in left if not look(chunk)]
             return not left
         what = ' and '.join(f"/{rx['source']}/ {where}" for rx, where in ((shows, 'on the screen'), (gone, 'to disappear')) if rx)
-        if shows:
-            self.seen.add(shows['source'])
         wait = Wait(id, look, what, self.patience, within)
         self.wait(wait)
         self.t.write(data.encode())
 
     def do_see(self, id, shows, within=None):
-        self.seen.add(shows['source'])
         self.watch(Wait(id, self.visible(shows), f"/{shows['source']}/ on the screen", self.patience, within))
 
     def do_gone(self, id, pattern, within=None):
-        if pattern['source'] not in self.seen and not self.visible(pattern)():
+        if name_of(pattern) not in self.seen and not self.visible(pattern)():
             raise Failed(f"/{pattern['source']}/ was never on the screen. Wait for it with sees first")
         self.watch(Wait(id, self.visible(pattern, False), f"/{pattern['source']}/ to disappear", self.patience, within))
 
     def do_output(self, id, pattern, within=None):
-        rx = regex(pattern)
-        def look(_):
-            text = self.raw.decode('utf-8', 'surrogateescape')
+        rx, size = regex(pattern), lambda text: len(text.encode('utf-8', 'surrogateescape'))
+        def look(chunk):
+            begin = max(0, len(self.raw) - len(chunk) - 10_000) if chunk else 0  # The rest was searched before.
+            text = self.raw[begin:].decode('utf-8', 'surrogateescape')
             if found := rx.search(text):
-                del self.raw[:len(text[:found.end()].encode('utf-8', 'surrogateescape'))]
+                start = begin + size(text[:found.start()])
+                del self.raw[start:start + size(found[0])]
             return bool(found)
         self.watch(Wait(id, look, f"/{pattern['source']}/ in the output", self.patience, within))
 
@@ -191,11 +202,13 @@ class Stage:
         self.look(wait, b'')
 
     def do_screen(self, _):
-        self.t.rest(.04)  # What Pi has just drawn may still be on its way.
+        while select.select([self.t.fd], [], [], 0)[0]:  # Pi wrote it before it asked.
+            self.t.pump()
         return self.t.screen.describe()
 
     def do_resize(self, _, columns=None, rows=None):
-        return dict(ms=self.t.change_size(columns or self.t.width, rows or self.t.rows, self.patience))
+        self.t.change_size(columns or self.t.width, rows or self.t.rows, self.patience)
+        return {}
 
     def do_type(self, _, scroll=None):
         self.typing = Typing(self.t, scroll and regex(scroll))
@@ -226,8 +239,9 @@ def play(t, spec, result):
             require_life(t, error)
             t.problem(str(error))
             return
-        for key in ('after', 'inventory'):
-            result[key] = finished[key]
+        result['inventory'] = finished['inventory']
+        result['after'] = max(finished['after'], result['after'] or finished['after'], key=lambda row: row['frames'])
+        result['outside'] += finished['outside']
         if twice := set(result['windows']) & set(finished['windows']):
             t.problem(f'two measurements are named {min(twice)}')
         result['windows'].update(finished['windows'])

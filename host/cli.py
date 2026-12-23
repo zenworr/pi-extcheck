@@ -7,7 +7,7 @@ from .bench import bench
 from .check import check
 from .findings import Report, Stop
 from .sandbox import Sandbox
-from .sessions import SIZES
+from .sessions import SIZES, remove
 from .show import show
 from .watch import watch
 from .target import CheckFailed, find_extension, locate
@@ -98,7 +98,7 @@ def examine(args, pi, target, found):
         if args.keep:
             print(f'Kept {work}', file=sys.stderr)
         else:
-            shutil.rmtree(work, ignore_errors=True)
+            remove(work)
     return against, report, details, raw
 
 

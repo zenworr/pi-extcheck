@@ -7,10 +7,10 @@ import { trackPrompts } from "./prompts.ts";
 import type { Answer, ModelRequest, OpenReply, Script } from "./provider.ts";
 import type { Envelope, Reply, Scenario, Screen, Tools } from "./types.d.ts";
 
-const WARM_UP = 3;
+const WARM_UP = 3, FRAME_MS = 20;
 const PROPERTIES = new Set(["grows", "sizes", "session", "files", "pi", "limits", "accept", "timeout", "slow", "model", "starting", "run", "exit"]);
 /** Once these return, something is known to have happened. */
-const PROOF = new Set(["sees", "gone", "output", "event", "cancelled"]);
+const PROOF = new Set(["sees", "gone", "output", "event", "cancelled"]), WAITS = new Set([...PROOF, "prompt", "settle"]);
 const REPLIES = ["text", "thinking", "name", "stream", "error"];
 
 export async function loadScenario(file: string): Promise<Scenario> {
@@ -44,6 +44,7 @@ function lazily<T>(create: () => T) {
       if (!values.has(key)) values.set(key, create());
       return values.get(key)!;
     },
+    has: (key: string) => values.has(key),
     delete(key: string) { values.delete(key); },
   };
 }
@@ -68,7 +69,7 @@ function driverRequests(send: Host["send"]) {
   };
 }
 
-interface Measurement { swallowKeys: boolean; presses: number[] }
+interface Measurement { swallowKeys: boolean; presses: number[]; pressed: boolean; waited: boolean }
 interface Stream { opened: PromiseWithResolvers<OpenReply>; name: string; agent: boolean; expected: boolean }
 
 export function scenarioScript(scenario: Scenario, spec: { size: number; project: string; swallowKeys?: string }, host: Host): Script {
@@ -78,20 +79,25 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
   const problem = (text: string) => { valid = false; host.problem(text); };
 
   const windows: Record<string, object> = {}; // What was measured
+  const outside: object[] = []; // What was counted before, between and after
   let current: Measurement | undefined; // The measurement that is running
   let keysMissed = false;
   function claim(name: string) { if (windows[name]) throw Error(`two measurements are named ${name}`); }
   async function record(name: string, body: (measurement: Measurement) => Promise<object>) {
     claim(name);
     if (current) throw Error(`${name} started while another measurement was running`);
-    current = { swallowKeys: spec.swallowKeys === name, presses: [] };
-    host.counters.cut();
-    try { windows[name] = { ...await body(current), work: host.counters.cut() }; } finally { current = undefined; }
+    const measurement = current = { swallowKeys: spec.swallowKeys === name, presses: [], pressed: false, waited: false };
+    outside.push(host.counters.cut());
+    try { windows[name] = { ...await body(current), work: host.counters.cut(), pressed: measurement.pressed }; } finally { current = undefined; }
   }
 
   const barriers = lazily(() => ({ open: Promise.withResolvers<void>(), opened: false, here: 0, arrivals: new Set<() => void>() }));
   const streams = lazily((): Stream => ({ opened: Promise.withResolvers(), name: "", agent: false, expected: false })); // It can be awaited before it starts
   const cancelled: Stream[] = [];
+  function live(name: string) {
+    if (!streams.has(name) && cancelled.some(s => s.name === name && !s.expected)) throw Error(`the reply ${name} was cancelled. If that's right, await t.cancelled("${name}")`);
+    return streams.get(name);
+  }
   const pattern = (r: RegExp | undefined) => {
     if (r && !(r instanceof RegExp)) throw Error(`expected a regular expression, not ${JSON.stringify(r)}`);
     return r && { source: r.source, flags: r.flags };
@@ -109,6 +115,7 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
         if (error && typeof error === "object") error.ofScenario = true;
         throw error;
       };
+      if (current?.presses.length && WAITS.has(what)) current.waited = true;
       return work(...args).then(result => { if (PROOF.has(what)) checks++; return result; }, failed).finally(() => unfinished.delete(key));
     };
   }
@@ -137,20 +144,21 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
     fail: (error, options) => ({ ...options, error }),
     stream: (name, options) => ({ ...options, stream: name }),
     delta: tracked("delta", async (name, piece) => {
-      await (await streams.get(name).opened.promise).add(typeof piece === "string" ? { text: piece } : piece);
+      const stream = live(name);
+      if (typeof piece !== "string" && "tool" in piece && piece.mayFail) tolerated.add(piece.tool);
+      await (await stream.opened.promise).add(typeof piece === "string" ? { text: piece } : piece);
       await nextFrame();
     }),
     finish: tracked("finish", async (name, { calls = [], ...options } = {}) => {
-      const reply = await streams.get(name).opened.promise;
+      const reply = await live(name).opened.promise;
       streams.delete(name); // The next reply can have the same name.
       await reply.finish({ ...options, calls: calls.map(toolCall) });
       await nextFrame();
     }),
     cancelled: tracked("cancelled", async name => {
-      const stream = streams.get(name);
+      const stream = cancelled.find(s => s.name === name && !s.expected) ?? streams.get(name);
       if (await (await stream.opened.promise).over !== "cancelled") throw Error(`the reply ${name} was not cancelled`);
       stream.expected = true;
-      streams.delete(name);
     }),
     async until(name) {
       const b = barriers.get(name);
@@ -178,7 +186,11 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
     event: tracked("event", event),
     press: tracked("press", async (key, { shows, gone, fresh = Boolean(current), within } = {}) => {
       const measurement = current, swallowed = measurement?.swallowKeys, data = encodeKey(key);
-      if (!shows && !gone) return void await driver.ask("write", { data: swallowed ? "" : data });
+      if (measurement) measurement.pressed = true;
+      if (!shows && !gone) {
+        if (swallowed) keysMissed = true;
+        return void await driver.ask("write", { data: swallowed ? "" : data });
+      }
       try {
         const { ms } = await driver.ask("press", { data: swallowed ? "" : data, shows: pattern(shows), gone: pattern(gone), fresh, within });
         checks++;
@@ -192,7 +204,10 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
     sees: tracked("sees", async (shows, options) => { await driver.ask("see", { shows: pattern(shows), ...options }); }),
     gone: tracked("gone", async (shown, options) => { await driver.ask("gone", { pattern: pattern(shown), ...options }); }),
     output: tracked("output", async (written, options) => { await driver.ask("output", { pattern: pattern(written), ...options }); }),
-    screen: tracked("screen", async () => readable(await driver.ask("screen"))),
+    screen: tracked("screen", async () => {
+      await new Promise(resolve => setTimeout(resolve, FRAME_MS));
+      return readable(await driver.ask("screen"));
+    }),
     resize: tracked("resize", async size => { await driver.ask("resize", size); }),
     measure: tracked("measure", async (name, times, step, { warmup = WARM_UP, clock } = {}) => {
       if (!(times >= 1)) throw Error(`${name} needs at least one repetition`);
@@ -200,11 +215,12 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
       await record(name, async measurement => {
         const samples: number[] = [], longest: number[] = [];
         for (let i = 0; i < times; i++) {
-          measurement.presses = [];
+          Object.assign(measurement, { presses: [], waited: false });
           const from = performance.now();
           await step(warmup + i);
           const { presses } = measurement, all = performance.now() - from;
           if (clock === "keys" && !presses.length) throw Error(`${name} pressed no key that shows something`);
+          if (!clock && measurement.waited) throw Error(`${name} waits for something after a key. Add { clock: "step" } to time all of it, or "keys"`);
           samples.push(presses.length && clock !== "step" ? presses.reduce((a, b) => a + b) : all);
           if (clock !== "step") longest.push(...presses);
         }
@@ -234,14 +250,14 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
   };
 
   const turns = new Map<string, number>();
-  const pendingCalls = new Map<string, { name: string; mayFail?: boolean }>();
+  const pendingCalls = new Map<string, { name: string; mayFail: boolean }>(), allowed = new Set<string>(), tolerated = new Set<string>(); // By id, and streamed ones by name
   const openReplies = new Map<string, OpenReply>(); // By session
   let starting: Promise<unknown> = Promise.resolve();
 
   function toolCall(reply: Reply) {
     if (!("name" in reply)) throw Error("calls takes what t.call returns");
     const call = fauxToolCall(reply.name, reply.args as any);
-    pendingCalls.set(call.id, reply);
+    if (reply.mayFail) allowed.add(call.id);
     return call;
   }
 
@@ -253,9 +269,9 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
       if (valid) {
         for (const what of unfinished.values()) problem(`the scenario ended without waiting for ${what}`);
         for (const { name, mayFail } of pendingCalls.values()) if (!mayFail) problem(`${name} never returned a result`);
-        for (const { name, expected } of cancelled) if (!expected) problem(`the reply ${name} of a subagent was cancelled`);
-        const left = prompts.left();
-        if (left) problem(left);
+        for (const { name, agent, expected } of cancelled) if (agent && !expected) problem(`the reply ${name} of a subagent was cancelled`);
+        await Promise.race([prompts.idle(), new Promise(resolve => setTimeout(resolve, 2_000))]); // Something may still be on its way.
+        if (prompts.left()) problem(prompts.left()!);
       }
     } catch (error) {
       problem(messageOf(error).slice(0, 1500));
@@ -263,9 +279,10 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
     // A finished subagent can still wake the agent. Only what comes after that is idle.
     const watchIdle = valid && host.counting;
     if (watchIdle) await host.counters.calm(3_000);
-    host.counters.cut();
+    outside.push(host.counters.cut());
     if (watchIdle) await new Promise(resolve => setTimeout(resolve, 500));
-    host.send({ event: "finished", windows, checks, after: host.counters.cut(), inventory: host.inventory, keysMissed, leaving, session: t.session });
+    if (valid && prompts.left()) problem(prompts.left()!);
+    host.send({ event: "finished", windows, outside, checks, after: host.counters.cut(), inventory: host.inventory, keysMissed, leaving, session: t.session });
   }
 
   async function answer(request: ModelRequest): Promise<Answer> {
@@ -282,8 +299,13 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
       open(reply) {
         const stream = streams.get(first.stream);
         Object.assign(stream, { name: first.stream, agent: kind === "agent" });
+
         openReplies.set(session, reply);
-        void reply.over.then(how => { if (how === "cancelled" && stream.agent) cancelled.push(stream); });
+        void reply.over.then(how => {
+          if (how !== "cancelled") return;
+          if (streams.get(stream.name) === stream) streams.delete(stream.name);
+          cancelled.push(stream);
+        });
         stream.opened.resolve(reply);
       },
     };
@@ -303,6 +325,7 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
       },
     },
     answer,
+    called({ id, name }) { pendingCalls.set(id, { name, mayFail: allowed.has(id) || tolerated.has(name) }); },
     failed(error) {
       problem(`the model script failed: ${messageOf(error).slice(0, 300)}`);
       setTimeout(stopped.resolve, 500); // Others usually fail for the same reason. Nobody will open the barriers now.

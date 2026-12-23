@@ -93,7 +93,7 @@ class Terminal:
             self.buffer += chunk
             self.heard_at = now()
             if self.screen:
-                self.screen.pending += chunk
+                self.screen.feed(chunk)
             self.heard(chunk)
         if self.server in ready:
             self.link = self.server.accept()[0]
@@ -156,6 +156,7 @@ class Terminal:
         """Returns the milliseconds until Pi has drawn everything again."""
         if (columns, rows) == (self.width, self.rows):
             raise Failed('the window already has this size')
+        self.events = [e for e in self.events if e['event'] != 'size']  # An old one says nothing about this change.
         self.width, self.rows = columns, rows
         if self.screen:
             self.screen.resize(columns, rows)
@@ -193,13 +194,11 @@ class Terminal:
         self.rest(settle)
         return elapsed
 
-    def fill_prompt(self, text, timeout=60, paste=False):
+    def fill_prompt(self, text, timeout=60):
         self.write(CLEAR_INPUT)
         self.buffer.clear()
-        self.write(f'\x1b[200~{text}\x1b[201~'.encode() if paste else text.encode())
-        # The editor breaks long lines, and shows long pastes only as a mark.
-        first = text.split('\n')[0][:60]
-        self.until(lambda: first in self.text() or paste and '[paste #' in self.text(), 'the prompt to appear', timeout)
+        self.write(text.encode())
+        self.sees(text[:60], 'the prompt to appear', timeout)
 
     def prompt(self, text, script='reply'):
         """Sends a prompt that the standard model answers. Returns the milliseconds until Pi has settled."""
@@ -443,7 +442,7 @@ def main():
         spec = json.load(f)
     os.environ['HOME'] = f'{os.getcwd()}/home'
     result = dict(failed=None, reached='startup', exhausted=False, problems=[], errors=[], inventory={}, phases={}, metrics={},
-                  windows={}, after=None, description=None, keysMissed=False, quit=None)
+                  windows={}, outside=[], after=None, description=None, keysMissed=False, quit=None)
     if spec['mode'] == 'session':
         result['failed'] = generate_session(spec)
     else:
