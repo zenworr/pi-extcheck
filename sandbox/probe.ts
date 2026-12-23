@@ -123,6 +123,7 @@ async function start() {
       if (isMain(session)) inventory.companions = this.extensions.filter((e: any) => !own(this).includes(e)).map((e: any) => e.resolvedPath ?? e.path);
       if (isMain(session)) inventory.loaded = own(this).map((e: any) => e.path);
       if (spec.count) own(this).forEach(counters.tag);
+      if (spec.scenario) this.extensions.forEach(watchFirst);
       return bindCore.apply(this, args);
     };
     ExtensionRunner.prototype.emitError = function (error: any) {
@@ -131,7 +132,8 @@ async function start() {
     };
     ExtensionRunner.prototype.emitMessageEnd = async function (event: any) {
       const result = await emitMessageEnd.call(this, event), session = this.sessionManager.getSessionId();
-      script.handled(result ? { ...event, message: result } : event, session, kindOf(session), event.message);
+      // Pi is about to change its message into the one an extension returned.
+      script.handled(result ? { ...event, message: { ...event.message } } : event, session, kindOf(session), { sent: event.message, kept: result ?? event.message });
       return result;
     };
     ExtensionRunner.prototype.emit = async function (event: any) {
@@ -161,6 +163,29 @@ async function start() {
     }
     after(prototype, "sendCustomMessage", self => followQueue(Object.getPrototypeOf(self.agent)));
   }
+  const firsts = new WeakMap<object, Record<string, any>>(); // By the extension, what the first handler of the current event got
+  function firstOf(runner: any) {
+    const got: Record<string, any> = {};
+    for (const extension of runner.extensions) firsts.set(extension, got);
+    return got;
+  }
+  const watched = new WeakSet<object>();
+  function watchFirst(extension: any) {
+    if (watched.has(extension)) return;
+    watched.add(extension);
+    const get = extension.handlers.get.bind(extension.handlers);
+    extension.handlers.get = (type: string) => {
+      const list = get(type);
+      if (!list || watched.has(list) || !["context", "context_with_system", "turn_end", "agent_before_settle"].includes(type)) return list;
+      watched.add(list);
+      const { slice } = list; // Pi dispatches this copy. The counters may have changed it.
+      return Object.defineProperty(list, "slice", { configurable: true, value: () => slice.call(list).map((handler: any) => (event: any, ...rest: any[]) => {
+        const got = firsts.get(extension);
+        if (got) got[type] ??= { ...event, ...event.messages && { messages: [...event.messages] } };
+        return handler(event, ...rest);
+      }) });
+    };
+  }
   const followed = new Set<object>();
   function followQueue(agent: any) {
     if (followed.has(agent)) return;
@@ -172,12 +197,10 @@ async function start() {
   function observeMore() {
     const { ExtensionRunner, ModelRegistry } = Pi as any, runner = ExtensionRunner.prototype;
     const seen: Record<string, (args: any[], runner: any) => object[]> = {
-      emitBoundary: ([event]) => [event],
       emitToolCall: ([event]) => [event],
       emitToolResult: ([event]) => [event],
       emitUserBash: ([event]) => [event],
       emitCacheWarmingDecision: ([event]) => [event],
-      emitContext: ([messages]) => [{ type: "context", messages: messages.filter((m: any) => m.role !== "system") }, { type: "context_with_system", messages: [...messages] }],
       emitBeforeProviderRequest: ([payload]) => [{ type: "before_provider_request", payload }],
       emitBeforeProviderHeaders: ([headers]) => [{ type: "before_provider_headers", headers }],
       emitBeforeAgentStart: ([trigger, systemPromptOptions], self) => [{ ...trigger, type: "before_agent_start", systemPromptOptions, get systemPrompt() { return self.createContext().getSystemPrompt(); } }],
@@ -189,6 +212,21 @@ async function start() {
       const tell = () => { for (const event of told) script.handled(event, session, kindOf(session)); };
       work.then(tell, tell);
     });
+    // Pi makes these events up for each handler, so ask the first one. Without a handler, only the context has a value.
+    const boundary = runner.emitBoundary, context = runner.emitContext;
+    if (!boundary || !context) throw unsupported("ExtensionRunner has changed");
+    runner.emitBoundary = async function (event: any, ...rest: any[]) {
+      const got = firstOf(this), result = await boundary.call(this, event, ...rest), session = this.sessionManager.getSessionId();
+      script.handled(got[event.type] ?? event, session, kindOf(session));
+      return result;
+    };
+    runner.emitContext = async function (messages: any[]) {
+      const visible = messages.filter(m => m.role !== "system"), got = firstOf(this), result = await context.call(this, messages);
+      const session = this.sessionManager.getSessionId();
+      for (const event of [got.context ?? { type: "context", messages: visible }, got.context_with_system ?? { type: "context_with_system", messages: [...result] }])
+        script.handled(event, session, kindOf(session));
+      return result;
+    };
     const { getShortcuts } = runner;
     runner.getShortcuts = function (...args: any[]) {
       return new Map([...getShortcuts.apply(this, args)].map(([key, shortcut]: any) => [key, { ...shortcut, async handler(...given: any[]) {

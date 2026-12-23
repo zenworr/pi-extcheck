@@ -26,6 +26,7 @@ class Screen:
         self.columns, self.rows, self.row, self.column = columns, rows, 0, 0
         self.style, self.wrap, self.rest, self.decoder = PLAIN, True, '', codecs.getincrementaldecoder('utf-8')('replace')
         self.pending, self.ready, self.clock, self.wanted = bytearray(), 0, 0, None
+        self.stepping = False
         self.arrivals = []  # [bytes still pending up to here, time]
         self.cells = [self.blank() for _ in range(rows)]
 
@@ -49,11 +50,14 @@ class Screen:
     def frames(self):
         """Draws one frame at a time, because some are only visible for a moment. Yields when each arrived."""
         while self.ready:
+            self.stepping = False
             end = self.pending.find(FRAME_END, 0, self.ready)
             end = end + len(FRAME_END) if end >= 0 else self.ready
             at = next(at for length, at in self.arrivals if length >= end)
             self.draw(end)
+            self.stepping = True  # Looking at this frame must not draw the next one.
             yield at
+        self.stepping = False
 
     def mark(self):
         """For `drawn`."""
@@ -106,7 +110,7 @@ class Screen:
 
     def draw(self, end=None):
         """Works off what has arrived. Only when somebody looks, because it takes time."""
-        if not self.ready:
+        if not self.ready or self.stepping:
             return
         end = end or self.ready
         data = self.rest + self.decoder.decode(self.pending[:end])

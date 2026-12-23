@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import verdicts
-from .findings import (NOTICEABLE_MS, Sources, Stop, about, added_passes, cost_in_huge_session, history, new_errors, passes_of, plural, reads_file,
+from .findings import (HISTORY, NOTICEABLE_MS, Sources, Stop, about, added_passes, cost_in_huge_session, history, merge, new_errors, passes_of,
                        stop_if, trouble)
 from .sandbox import COMPILED, shortage
 from .sessions import HUGE_ENTRIES, HUGE_HEAP_MIB, SIZES, open_session, project_of, realistic_session, remove, rewind, session_file, small_entries
@@ -13,7 +13,6 @@ from .target import CheckFailed, exposes_home, find_extension
 
 DEFAULT_ENTRIES = 2000
 COPIED = 50_000_000  # Bytes. Larger sessions are only rewound.
-REST = 'the rest of the scenario'
 
 
 def discover(target, given=None):
@@ -265,80 +264,81 @@ class Runner:
 
 def count_work(runner):
     """The rules of the standard check that also make sense here."""
-    # First, because its errors are known errors.
-    old = runner.play('old', runner.last, count=True) if 'old' in runner.versions else None
+    # The old version first, because its errors are known errors.
+    old = runner.each_size(lambda i: runner.play('old', i, count=True)) if 'old' in runner.versions else [None] * len(runner.sessions)
     counted = runner.each_size(lambda i: runner.play('new', i, count=True))
-    small, large = counted[0], counted[-1]
-    reported = set()  # The same place at the other size is no news.
-    for index, run in list(enumerate(counted))[::-1]:
-        for name, window in run['windows'].items():
-            if window['kind'] != 'value':
-                judge_history(runner, name, window, old and old['windows'][name], index, reported)
-        judge_rest(runner, run['outside'], old['outside'] if old else [], index, reported)
-    for name, window in large['windows'].items() if runner.last else ():
+    judge_history(runner, counted, old)
+    for name, window in counted[-1]['windows'].items() if runner.last else ():
         if window['kind'] != 'value':
-            judge_reads(runner, name, window, small['windows'][name], old and old['windows'][name])
-    frames = max(run['after']['frames'] for run in counted)
-    if frames > 3 + (old['after']['frames'] if old else 0):
+            judge_reads(runner, name, window, counted[0]['windows'][name], old[-1] and old[-1]['windows'][name])
+    frames, before = max((run['after']['frames'], reference['after']['frames'] if reference else 0) for run, reference in zip(counted, old))
+    if frames > 3 + before:
         runner.findings.add('warn', 'Keeps redrawing the screen after the scenario', f'{frames} redraws in half a second')
 
 
-def entries_of(runner, index):
-    return max(DEFAULT_ENTRIES, runner.sessions[index].entries)  # From a tiny session, the estimate would mean nothing.
-
-
-def judge_rest(runner, rows, old, index, reported):
-    """History passes outside of measurements. Reading it once, to open something, can be fine, so only a pass that Pi makes for a listener is a problem."""
-    findings, sources = runner.findings, runner.sources
-    counted, before = ({key: sum(h.get(key, 0) for h in tables) for key in {k for h in tables for k in h}}
-                       for tables in ([history(row['ops']) for row in side] for side in (rows, old)))
-    spent = {}
-    for row in rows:
-        for cause, ms in row['cost'].items():
-            spent[cause] = spent.get(cause, 0) + ms
-    added = added_passes(counted, before, sources, 1.1 if old else 1)
-    for cause, methods in added.items():
-        if (REST, cause) in reported:
-            continue
-        reported.add((REST, cause))
-        times = max(methods.values())
-        cost = cost_in_huge_session({cause: methods}, counted, spent, entries_of(runner, index)) / times
-        work = passes_of(runner.versions['new'], sources, cause, methods, 'in all')
-        where, price = f'Goes through the whole session history in {REST}', 'Reads the whole session file' if 'readSession' in methods else f'In a 4 GB session roughly {about(cost)} each time'
-        if excuse := findings.excuse(work):
-            findings.add('note', f'Accepted history passes in {REST}', work, excuse['why'])
-        else:
-            findings.add('fail' if cause.startswith('gate:') and cost >= NOTICEABLE_MS else 'warn', where, price, work)
+@dataclass(frozen=True)
+class Passes:
+    """How one place goes through the history during one part of a scenario."""
+    cause: str
+    methods: dict
+    cost: float  # Milliseconds in a 4 GB session, for each action. For the rest of the scenario, each time
 
 
 def repetitions(window):
     return 1 if window['kind'] == 'typing' else len(window['samples'])
 
 
-def judge_history(runner, name, window, old, index, reported):
-    findings = runner.findings
-    counted, ratio = history(window['work']['ops']), 1
-    if old:
-        ratio = 1.1 * repetitions(window) / repetitions(old)
-    added = added_passes(counted, history(old['work']['ops']) if old else {}, runner.sources, ratio)
-    added = {cause: methods for cause, methods in added.items() if (name, cause) not in reported}
-    reported |= {(name, cause) for cause in added}
-    place = lambda cause: passes_of(runner.versions['new'], runner.sources, cause, added[cause], 'in all')
+def passes_in(runner, index, work, old, ratio, times=None):
+    """The passes of one run that the old version doesn't make."""
+    counted = history(work['ops'])
+    entries = max(DEFAULT_ENTRIES, runner.sessions[index].entries)  # From a tiny session, the estimate would mean nothing.
+    for cause, methods in added_passes(counted, history(old['ops']) if old else {}, runner.sources, ratio).items():
+        cost = cost_in_huge_session({cause: methods}, counted, work['cost'], entries)
+        yield Passes(cause, methods, float('inf') if 'readSession' in methods else cost / (times or max(methods.values())))
+
+
+def total(rows):
+    """Adds up what was counted beside the measurements."""
+    return dict(ops={method: merge(row['ops'].get(method, {}) for row in rows) for method in HISTORY}, cost=merge(row['cost'] for row in rows))
+
+
+def judge_history(runner, counted, old):
+    """Each place counts once, at the size where it costs most."""
+    parts = {}
+    def add(name, found):
+        worst = parts.setdefault(name, {})
+        for passes in found:
+            if passes.cause not in worst or passes.cost > worst[passes.cause].cost:
+                worst[passes.cause] = passes
+    for index, (run, reference) in enumerate(zip(counted, old)):
+        for name, window in run['windows'].items():
+            if window['kind'] != 'value':
+                before = reference and reference['windows'][name]
+                ratio = 1.1 * repetitions(window) / repetitions(before) if before else 1
+                add(name, passes_in(runner, index, window['work'], before and before['work'], ratio, repetitions(window)))
+        add(None, passes_in(runner, index, total(run['outside']), reference and total(reference['outside']), 1.1 if reference else 1))
+    kinds = {name: window['kind'] for name, window in counted[-1]['windows'].items()}
+    for name, found in parts.items():
+        report_history(runner, f'during "{name}"' if name else 'in the rest of the scenario', kinds.get(name), found.values())
+
+
+def report_history(runner, where, kind, found):
+    findings, accepted, bad = runner.findings, {}, []
+    place = lambda passes: passes_of(runner.versions['new'], runner.sources, passes.cause, passes.methods, 'in all')
     # Accept one place at a time, so that a new one is still a finding.
-    accepted = {}
-    for cause in list(added):
-        if excuse := findings.excuse(place(cause)):
-            accepted.setdefault(excuse['why'], []).append(place(cause))
-            del added[cause]
+    for passes in found:
+        excuse = findings.excuse(place(passes))
+        accepted.setdefault(excuse['why'], []).append(place(passes)) if excuse else bad.append(passes)
     for why, places in accepted.items():
-        findings.add('note', f'Accepted history passes during "{name}"', *places, why)
-    if not added:
-        return
-    cost = cost_in_huge_session(added, counted, window['work']['cost'], entries_of(runner, index)) / repetitions(window)
-    findings.add('fail' if reads_file(added) or cost >= NOTICEABLE_MS else 'warn', f'Goes through the whole session history during "{name}"',
-                 'Reads the whole session file' if reads_file(added)
-                 else f'In a 4 GB session roughly {about(cost)} {"in total" if window["kind"] == "typing" else "for each action"}',
-                 *map(place, list(added)[:5]))
+        findings.add('note', f'Accepted history passes {where}', *places, why)
+    # Beside the measurements, reading it once can be fine, for example to open something. Then only what Pi does for a listener is a problem.
+    groups = [bad] if kind else [[passes] for passes in bad]
+    for group in filter(None, groups):
+        cost = sum(passes.cost for passes in group)
+        serious = cost >= NOTICEABLE_MS and (kind or group[0].cause.startswith('gate:'))
+        each = 'each time' if not kind else 'in total' if kind == 'typing' else 'for each action'
+        findings.add('fail' if serious else 'warn', f'Goes through the whole session history {where}',
+                     'Reads the whole session file' if cost == float('inf') else f'In a 4 GB session roughly {about(cost)} {each}', *map(place, group[:5]))
 
 
 def lookups(window, sources):

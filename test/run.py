@@ -395,6 +395,20 @@ def misuse(d, check):
     flow('/LOADED/ on the screen and /OLD/', 'await t.press("alt+k"); await t.sees(/OLD/); await t.press("alt+j", { shows: /LOADED/, gone: /OLD/ });',
          extension='const show = (key: any, lines: any) => pi.registerShortcut(key, { handler: (ctx: any) => ctx.ui.setWidget("w", lines) }); show("alt+k", ["OLD"]);'
                    ' pi.registerShortcut("alt+j", { handler: async (ctx: any) => { ctx.ui.setWidget("w", ["OLD LOADED"]); await new Promise(r => setTimeout(r, 200)); ctx.ui.setWidget("w", ["empty"]); } });')
+    late = 'pi.registerShortcut("alt+j", { handler: async (ctx: any) => { ctx.ui.setWidget("ok", ["Starting"]); await new Promise(r => setTimeout(r, 200)); pi.sendUserMessage("late"); } });'
+    flow(r'Add { clock: \"step\" }', 'await t.measure("m", 1, async () => { await t.press("alt+j", { shows: /Starting/ }); await t.arrived("sent"); }, { warmup: 0 }); t.signal("sent"); await t.settle();',
+         model='async (_, t) => { await t.until("sent"); return "Fine."; }', extension=late)
+    flow(r'ended \"well\"', 'await t.press("alt+j", { shows: /Starting/ }); await t.settle({ ends: "unanswered", within: 1 });', extension=late)
+    flow(r'ended \"well\"', 'const p = t.prompt("hi"); await t.delta("s", "x"); await t.press("alt+j"); await t.sleep(100); await t.finish("s"); await p; await t.settle({ ends: "unanswered" }); t.check(true, "");', model=first,
+         extension='pi.registerShortcut("alt+j", { handler: () => pi.sendUserMessage("steered", { deliverAs: "steer" }) });')
+    flow('', 'const [c, s, m, e] = ["context", "context_with_system", "message_end", "turn_end"].map(name => t.event(name, { match: (e: any) => !e.message || e.message.role === "assistant" }));'
+             ' await t.prompt("old"); const text = (x: any) => JSON.stringify(x); t.check(text((await c).messages).includes(`"old"`), "context"); t.check(text((await s).messages).includes("ALTERED"), "changed by the first");'
+             ' t.check(text((await m).message).includes("secret"), "before the change"); t.check((await e).context && (await e).entries, "whole event");', code=0, model='() => "secret"',
+         extension='pi.on("context", ({ messages }: any) => ({ messages: messages.map((m: any) => m.role === "user" ? { ...m, content: "ALTERED" } : m) })); pi.on("context_with_system", () => {}); pi.on("turn_end", () => {});'
+                   ' pi.on("message_end", ({ message }: any) => message.role === "assistant" ? { message: { ...message, content: [{ type: "text", text: "redacted" }] } } : undefined);',
+         more='accept: [{ finding: "listens for turn_end", why: "test" }],')
+    flow('', 'await t.press("alt+j", { shows: /LOADING/ }); await t.sees(/FINISHED/);', code=0,
+         extension=frames.replace('BODY', 'const f = (s: string) => `\\x1b[?2026h\\x1b[3;1H${s}\\x1b[?2026l`; w(f("LOADING ") + f("FINISHED"));'))
     redact = 'pi.registerCommand("redact", { handler: async (_: string, ctx: any) => { const fs = await import("node:fs"), f = ctx.sessionManager.getSessionFile(), text = fs.readFileSync(f, "utf8");' \
              ' ctx.ui.notify("found " + text.includes("sample 0")); fs.writeFileSync(f, text.replace("sample 0", "redacted")); } });'
     flow('', 'await t.prompt("/redact"); await t.sees(/found true/); t.value("x", 1);', code=0, extension=redact)

@@ -149,7 +149,8 @@ export interface Tools {
   /** Submit a prompt or a command such as /compact, and wait until everything it caused is over. The reply has to end well.
    * Say so if it should end another way. */
   prompt(text: string, options?: { ends?: Ending }): Promise<void>;
-  /** Wait for replies that no prompt asked for, for example after a shortcut. */
+  /** Wait for replies that no prompt asked for, for example after a shortcut. Returns at once if one has ended since the
+   * last t.settle. { ends: "unanswered", within: 2 } makes sure that none comes for two seconds. */
   settle(options?: Within & { ends?: Ending }): Promise<void>;
   /** Wait for the next event of this type after Pi's extensions have handled it. Names are those of pi.on. Call it
    * before the action that causes the event. It has what Pi gives the first handler. Some, such as turn_end, only happen if an extension listens. */

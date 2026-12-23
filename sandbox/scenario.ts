@@ -10,7 +10,7 @@ import type { Envelope, Reply, Scenario, Screen, Tools } from "./types.d.ts";
 const WARM_UP = 3, FRAME_MS = 20;
 const PROPERTIES = new Set(["grows", "sizes", "session", "files", "pi", "limits", "accept", "timeout", "slow", "model", "starting", "run", "exit"]);
 /** Once these return, something is known to have happened. */
-const PROOF = new Set(["sees", "gone", "output", "event", "cancelled"]), WAITS = new Set([...PROOF, "prompt", "settle"]);
+const PROOF = new Set(["sees", "gone", "output", "event", "cancelled"]), WAITS = new Set([...PROOF, "prompt", "settle", "arrived"]);
 const REPLIES = ["text", "thinking", "name", "stream", "error"];
 
 export async function loadScenario(file: string): Promise<Scenario> {
@@ -329,9 +329,9 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
       problem(`the model script failed: ${messageOf(error).slice(0, 300)}`);
       setTimeout(stopped.resolve, 500); // Others usually fail for the same reason. Nobody will open the barriers now.
     },
-    handled(event, session, kind, original) {
+    handled(event, session, kind, message) {
       if (kind !== "other") openReplies.get(session)?.handled(event);
-      if (kind === "main") prompts.handled(event, original);
+      if (kind === "main") prompts.handled(event, message);
       for (const look of [...waiters]) look(event, session, kind);
       const call = event.type === "tool_execution_end" && pendingCalls.get(event.toolCallId);
       if (!call) return;

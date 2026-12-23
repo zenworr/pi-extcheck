@@ -90,6 +90,15 @@ def history(ops):
     return {(method, cause): n for method in HISTORY for cause, n in ops.get(method, {}).items() if cause != 'pi'}
 
 
+def merge(tables):
+    """Adds up counts."""
+    out = {}
+    for table in tables:
+        for key, n in table.items():
+            out[key] = out.get(key, 0) + n
+    return out
+
+
 def added_passes(new, old, sources, ratio=1):
     """What the extension does beyond `ratio` times the old version's work: {cause: {method: count}}."""
     def total(table, method, place=None):

@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Host } from "./probe.ts";
 import type { Ending } from "./types.d.ts";
 
-interface Outcome { ending: Ending; detail: string }
+interface Outcome { ending: Ending; detail: string; shared?: boolean }
 interface Submission { text: string; open: boolean; started: boolean; outcomes: Outcome[] }
 const TAKEN_WITHIN_MS = 10_000;
 const UNANSWERED: Outcome = { ending: "unanswered", detail: "" };
@@ -15,6 +15,7 @@ export function trackPrompts(host: Host, enter: (text: string) => Promise<unknow
   const taking: { submission: Submission; taken: PromiseWithResolvers<{ text: string; work: Promise<unknown> }> }[] = [];
   const entered: Submission[] = []; // Taken by the editor. Pi's main loop picks them up without their context.
   const answering = new Set<Submission>(); // Whose messages the current run has got
+  let uninvited = false; // Whether the current run got a message of its own from an extension or a key
   let reply: Outcome | undefined; // The last one of the current run
   let unclaimed: Outcome[] = [], arrived = () => {}; // Of runs that belong to no prompt
 
@@ -62,11 +63,13 @@ export function trackPrompts(host: Host, enter: (text: string) => Promise<unknow
       }
       require(name, submission.outcomes, ends ? [ends] : /^[/!]/.test(text) ? ["well", "unanswered"] : ["well"]);
     },
-    async settle({ ends = "well", within = 30 }: { ends?: Ending; within?: number } = {}) {
+    async settle({ ends = "well", within }: { ends?: Ending; within?: number } = {}) {
       await idle();
-      if (!unclaimed.length && ends !== "unanswered") {
+      // Without a reply there is nothing to wait for, unless the scenario says how long to look.
+      const seconds = within ?? (ends === "unanswered" ? 0 : 30);
+      if (!unclaimed.length && seconds) {
         let timer: any;
-        await new Promise<void>(resolve => { arrived = resolve; timer = setTimeout(resolve, within * 1000); });
+        await new Promise<void>(resolve => { arrived = resolve; timer = setTimeout(resolve, seconds * 1000); });
         clearTimeout(timer);
         await idle();
       }
@@ -87,25 +90,26 @@ export function trackPrompts(host: Host, enter: (text: string) => Promise<unknow
       return submission ? cause.run(submission, go) : go();
     },
     queued(message: object) { queued.set(message, cause.getStore()); },
-    handled({ type, message }: any, original = message) {
+    handled({ type }: any, message?: { sent: object; kept: any }) {
       if (type === "agent_start") joins(cause.getStore());
-      if (type !== "message_end") return;
-      if (queued.has(original)) joins(queued.get(original));
-      if (message.role !== "assistant") return;
-      const ending = message.stopReason === "error" || message.stopReason === "aborted" ? message.stopReason : "well";
-      reply = { ending, detail: message.errorMessage ?? "" };
+      if (!message) return;
+      const { sent, kept } = message;
+      if (queued.has(sent)) { if (queued.get(sent)?.open) joins(queued.get(sent)); else uninvited = true; }
+      if (kept.role !== "assistant") return;
+      reply = { ending: kept.stopReason === "error" || kept.stopReason === "aborted" ? kept.stopReason : "well", detail: kept.errorMessage ?? "" };
     },
     settled(aborted: boolean) {
-      const ended = aborted ? { ending: "aborted" as const, detail: "" } : reply, own = [...answering].filter(s => s.open);
+      const ended: Outcome | undefined = aborted ? { ending: "aborted" as const, detail: "" } : reply, own = [...answering].filter(s => s.open), extra = uninvited;
       reply = undefined;
+      uninvited = false;
       answering.clear();
       if (!ended) return;
       for (const s of own) s.outcomes.push(ended);
-      if (!own.length) { unclaimed.push(ended); arrived(); }
+      if (!own.length || extra) { unclaimed.push({ ...ended, shared: own.length > 0 }); arrived(); }
     },
     /** A reply that went wrong without anybody waiting for it. */
     left() {
-      const bad = unclaimed.find(o => o.ending !== "well");
+      const bad = unclaimed.find(o => o.ending !== "well" && !o.shared); // A prompt has judged the shared ones.
       return bad && `a reply that no prompt waited for ended "${bad.ending}": ${bad.detail}`;
     },
   };

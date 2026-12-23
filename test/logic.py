@@ -245,6 +245,24 @@ class ScenarioRules(unittest.TestCase):
         self.assertEqual(self.count(reading(2000), accept=excuse), ['note'])
         self.assertEqual(self.count(reading(2000), accept=excuse, trusted=False), ['fail'])
 
+    def test_history_at_each_size(self):
+        gate, place = 'gate:turn_end', '/x/new/a.ts:1'
+        only = lambda size: lambda side, index, _: played(*(({'getBranch': {gate: 10}}, {gate: 2000}) if index == size else ()))
+        self.assertEqual(self.count(only(0)), ['fail'], 'also if only the small size does it')
+        self.assertEqual(self.count(only(0), old=True), [], 'the same in the old version')
+        moved = lambda side, index, options: only(0 if side == 'old' else 1)(side, index, options)
+        self.assertEqual(self.count(moved, old=True), ['fail'], 'each size has its own reference')
+        cheaper = lambda side, index, _: played({'getBranch': {place: (100, 1)[index]}}, {place: (3000, 20)[index]})
+        self.assertEqual(self.count(cheaper), ['fail'], 'the worse size decides')
+
+    def test_history_beside_measurements(self):
+        def row(cause, ms, method='getBranch'):
+            return lambda *_: played(outside=[dict(ops={method: {cause: 1}}, cost={cause: ms})] * 2)
+        self.assertEqual(self.count(row('gate:turn_end', 300)), ['fail'])
+        self.assertEqual(self.count(row('/x/new/a.ts:1', 300)), ['warn'], 'may be needed to open something')
+        self.assertEqual(self.count(row('/x/new/a.ts:1', 0, 'readSession')), ['warn'])
+        self.assertEqual(self.count(row('gate:turn_end', 300), old=True), [])
+
     def test_reads(self):
         grows = lambda side, index, _: played({'getEntry': {f'/x/{side}/a.ts:1': (2_000, 200_000)[index]}})
         self.assertEqual(self.count(grows), ['fail'])
@@ -346,8 +364,10 @@ class ScreenRules(unittest.TestCase):
         screen, seen = self.after(), []
         screen.feed(b''.join(b'\x1b[?2026h\x1b[2J\x1b[H%s\x1b[?2026l' % word for word in (b'loading', b'done')))
         for _ in screen.frames():
-            seen.append(screen.line(screen.cells[0]))
+            seen.append(screen.text().strip())
         self.assertEqual(seen, ['loading', 'done'])
+        screen.feed(b'\x1b[1;1Hmore')
+        self.assertIn('more', screen.text())
 
     def test_colours(self):
         pieces = self.after('\x1b[1;38;2;255;0;0mred\x1b[0m \x1b[48;5;42mx').describe()['styled'][0]

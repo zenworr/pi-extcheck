@@ -23,8 +23,8 @@ export interface Script {
   sent?(payload: any): void;
   /** The session on the screen has started, reloaded or been replaced. */
   started?(): void;
-  /** Pi and its extensions have finished handling an event. */
-  handled(event: any, session: string, kind: Kind, original?: object): void;
+  /** Pi and its extensions have finished handling an event. Extensions can keep another message than Pi sent. */
+  handled(event: any, session: string, kind: Kind, message?: { sent: object; kept: any }): void;
   /** Something was entered in the prompt. */
   submitted?(text: string, go: () => unknown): Promise<unknown>;
   /** The session on the screen gets a prompt, from Pi itself or from an extension. */

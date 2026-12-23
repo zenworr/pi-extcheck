@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import cache, cached_property
 from pathlib import Path
 
-from .findings import (HISTORY, NOTICEABLE_MS, Sources, Stop, about, added_passes, cost_in_huge_session, history, new_errors, passes_of, plural,
+from .findings import (HISTORY, NOTICEABLE_MS, Sources, Stop, about, added_passes, cost_in_huge_session, history, merge, new_errors, passes_of, plural,
                        reads_file, stop_if, trouble)
 from .sandbox import COMPILED
 from .sessions import session_file, small_entries
@@ -30,15 +30,6 @@ ADVICE = {
     'gate:agent_before_settle': 'Just listening for agent_before_settle makes Pi do this. Use agent_settled unless you need entries or continue.',
     'getContextUsage': 'ctx.getContextUsage() can rebuild the context. Call it rarely and keep the result.',
 }
-
-
-def merge(tables):
-    """Adds up counts."""
-    out = {}
-    for table in tables:
-        for key, n in table.items():
-            out[key] = out.get(key, 0) + n
-    return out
 
 
 class Comparison:
