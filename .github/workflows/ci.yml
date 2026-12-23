@@ -10,12 +10,16 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
+    # The 24.04 hosted image denies the user namespaces needed by the sandbox.
+    runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
       - run: python3 test/logic.py
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -24,4 +28,5 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/pi" --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.11.0
           echo "$RUNNER_TEMP/pi/node_modules/.bin" >> "$GITHUB_PATH"
+      - run: ./pi-extcheck test/extensions/clean.ts
       - run: python3 test/run.py
