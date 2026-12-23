@@ -15,6 +15,7 @@ class Terminal:
         self.server.bind(spec['socket'])
         self.server.listen(1)
         self.link, self.pending, self.events, self.problems = None, b'', [], []
+        self.call = spec.get('call')
         home = f'{box}/home'
         agent = f'{home}/agent'
         os.makedirs(f'{home}/project/.git')
@@ -147,6 +148,14 @@ def work(t, phases):
         t.prompt(f'test {name}'.encode(), scenario)
         t.rest(.2)
         phases[name] = t.phase()
+    if t.call:
+        phases['call'] = None
+        t.prompt(b'test call', 'call')
+        t.link.sendall(b'{"quiet": true}\n')  # Background work may go on after the reply.
+        t.event('quiet')
+        phases['call'] = t.phase()
+        t.rest(1.5)
+        phases['idle after call'] = t.phase()
     for width in (92, 128):
         t.buffer.clear()
         t.resize(t.fd, width)
@@ -169,6 +178,14 @@ def work(t, phases):
     before = now()
     t.quit()
     return round(now() - before, 1)
+
+
+def launch(t, phases):
+    t.until(lambda: b'XC-READY:128' in t.text(), 'Pi to start', 120)
+    phases['launch'] = (now() - t.started) * 1000
+    phases['inventory'] = t.phase()['inventory']
+    os.killpg(t.proc.pid, signal.SIGKILL)
+    t.proc.wait()
 
 
 def timing(t, phases):
@@ -199,7 +216,7 @@ def main():
     result = {'phases': {}}
     t = Terminal(spec, box)
     try:
-        result['quit'] = (timing if spec['plain'] else work)(t, result['phases'])
+        result['quit'] = {'launch': launch, True: timing, False: work}[spec['plain']](t, result['phases'])
     except Failed as error:
         result['failed'] = str(error)
     finally:

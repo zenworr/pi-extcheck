@@ -18,6 +18,8 @@ interface Active { extension: string; event: string; running: boolean }
 
 // Expected model requests and tool calls. A run that did anything else measured something else.
 const SCENARIOS: Record<string, { requests: number; tools: number }> = {
+  // call: the tool named with --call. Requests from subagents aren't counted.
+  call: { requests: 2, tools: 1 },
   reply: { requests: 1, tools: 0 }, tools: { requests: 4, tools: 3 }, stream: { requests: 1, tools: 0 },
 };
 
@@ -26,7 +28,7 @@ function start() {
   const send = (message: object) => socket.write(JSON.stringify(message) + "\n");
   const als = new AsyncLocalStorage<Active | string>();
   const fresh = () => ({ ops: {} as Counts, cost: {} as Counts, handlers: {} as Record<string, { n: number; slow: number[] }>,
-    broken: [] as string[], errors: [] as string[], network: {} as Counts, programs: {} as Counts, parts: {} as Counts, footprint: 0, active: 0 });
+    broken: [] as string[], errors: [] as string[], network: {} as Counts, programs: {} as Counts, parts: {} as Counts, footprint: 0, active: 0, frames: 0, subagents: 0, freeze: 0 });
   let row = fresh(), previous: string[] | undefined, previousRest = "";
   let turn = { scenario: "reply", requests: 0, tools: 0, failed: "" };
   const inventory = { loaded: [] as string[], events: [] as string[], commands: [] as string[], tools: [] as string[] };
@@ -34,6 +36,8 @@ function start() {
   const inside = (path = "") => roots.some(r => path === r || path.startsWith(r + "/"));
   const count = (table: Counts, key: string) => { table[key] = (table[key] ?? 0) + 1; };
 
+  // Subagents in the same process load this file too. Only the session on the screen drives the test.
+  let main: string | undefined, drawn = false;
   let overhead = 0; // Time spent looking at stacks. Not the extension's.
   // The extension frame closest to the call, as file:line.
   function frame() {
@@ -167,15 +171,16 @@ function start() {
     if (!bindCore || !emit) throw Error("unsupported Pi version: ExtensionRunner changed");
     let runner: any;
     ExtensionRunner.prototype.bindCore = function (...args: any[]) {
-      runner = this;
+      if (!this.sessionManager) throw Error("unsupported Pi version: ExtensionRunner has no sessionManager");
+      if ((main ??= this.sessionManager.getSessionId()) === this.sessionManager.getSessionId()) runner = this;
       const own = this.extensions.filter((e: any) => inside(e.resolvedPath) || inside(e.path));
-      inventory.loaded = own.map((e: any) => e.path);
+      if (runner === this) inventory.loaded = own.map((e: any) => e.path);
       if (!spec.plain) own.forEach(tag);
       return bindCore.apply(this, args);
     };
     ExtensionRunner.prototype.emit = async function (event: any) {
       const result = await emit.call(this, event);
-      if (event.type !== "agent_settled") return result;
+      if (event.type !== "agent_settled" || this !== runner) return result;
       const own = (runner?.extensions ?? []).filter((e: any) => inside(e.resolvedPath) || inside(e.path));
       for (const e of own) for (const name of e.handlers.keys()) seen.add(name);
       inventory.events = [...seen].filter(name => !ran.has(name));
@@ -183,6 +188,7 @@ function start() {
       inventory.tools = own.flatMap((e: any) => [...e.tools.keys()]);
       const expected = SCENARIOS[turn.scenario];
       const problem = event.aborted ? "the reply was cancelled"
+        : turn.scenario === "call" ? turn.tools === spec.call.times ? "" : `${spec.call.name} did not work${turn.failed && `: ${turn.failed}`}`
         : turn.requests !== expected.requests ? `Pi made ${turn.requests} of ${expected.requests} model requests`
         : turn.tools !== expected.tools ? `${turn.tools} of ${expected.tools} Bash commands worked${turn.failed && `: ${turn.failed}`}` : "";
       send({ event: "settled", problem });
@@ -196,8 +202,8 @@ function start() {
     for (let i = 0; i < 6; i++) {
       for (const timer of live) if (timer._destroyed) live.delete(timer);
       const now: Counts = { timers: live.size };
-      now["event listeners"] = [process, process.stdin, process.stdout].reduce((n, emitter) =>
-        n + emitter.eventNames().reduce((m, e) => m + emitter.listenerCount(e as string), 0), 0);
+      for (const [name, emitter] of Object.entries({ process, stdin: process.stdin, stdout: process.stdout }))
+        for (const e of emitter.eventNames()) now[`${name} ${String(e)} listeners`] = emitter.listenerCount(e as string);
       for (const kind of process.getActiveResourcesInfo()) if (kind !== "Timeout" && kind !== "Immediate") count(now, kind);
       least = least ? Object.fromEntries(Object.keys(least).map(k => [k, Math.min(least![k], now[k] ?? 0)])) : now;
       await new Promise(resolve => setTimeout(resolve, 50));
@@ -231,10 +237,20 @@ function start() {
   const faux = fauxProvider({ tokenSize: { min: 4, max: 4 }, models: [{ id: "bench", contextWindow: 1_000_000 }] });
   // Real providers run the request hooks before the response hooks. The scripted one does the opposite.
   const provider = faux.provider as any;
+  // Subagents get their own script: one Bash command, then a reply that streams for about two seconds.
+  const delegate = fauxProvider({ tokenSize: { min: 4, max: 4 }, tokensPerSecond: 100, models: [{ id: "bench", contextWindow: 1_000_000 }] });
+  let lastRequest = 0;
   for (const m of ["stream", "streamSimple"]) {
     const original = provider[m];
     if (typeof original !== "function") throw Error(`unsupported Pi version: the scripted provider has no ${m}`);
-    provider[m] = function (model: unknown, context: unknown, options: any) {
+    provider[m] = function (model: unknown, context: any, options: any) {
+      lastRequest = performance.now();
+      if (options?.sessionId && options.sessionId !== main) {
+        row.subagents++;
+        const worked = context.messages.some((message: any) => message.role === "toolResult");
+        delegate.setResponses([worked ? reply("The subagent reports several words. ".repeat(23)) : reply(fauxToolCall("bash", { command: "echo ok" }), { stopReason: "toolUse" })]);
+        return (delegate.provider as any)[m](model, context, options);
+      }
       return original.call(this, model, context, { ...options, onResponse: undefined, respond: options?.onResponse });
     };
   }
@@ -248,22 +264,37 @@ function start() {
       return message;
     };
     const step = () => reply(fauxToolCall("bash", { command: "echo ok" }), { stopReason: "toolUse" });
+    if (turn.scenario === "call") { // Finished background work can wake the agent again. The tool runs only once.
+      const later = Array(20).fill(reply("Done."));
+      return (turn.requests ? later : [reply(Array.from({ length: spec.call.times }, () => fauxToolCall(spec.call.name, spec.call.args)), { stopReason: "toolUse" }), ...later]).map(say);
+    }
     const messages = turn.scenario === "tools" ? [step(), step(), step(), reply("Done.")]
       : [reply(turn.scenario === "stream" ? "A longer answer with several words. ".repeat(40) : "Done.")];
     return messages.map(say);
   }
 
+  const every = setInterval;
   observe();
   if (!spec.plain) instrument();
   process.on("unhandledRejection", reason => { row.errors.push(`unhandled rejection: ${String((reason as any)?.stack ?? reason).slice(0, 400)}`); });
   process.on("exit", () => { writeFile(spec.exit, JSON.stringify(row.errors)); });
+  // The longest time in which nothing else could run. monitorEventLoopDelay misses some.
+  let freeze = 0, tick = performance.now();
+  const beat = () => { const now = performance.now(); freeze = Math.max(freeze, now - tick - 5); tick = now; };
+  if (!spec.plain) every(beat, 5).unref();
   let input = "", load = performance.eventLoopUtilization(), charged = 0;
   socket.on("data", async data => {
     input += data;
     const lines = input.split("\n");
     input = lines.pop()!;
     for (const line of lines) {
-      const { scenario, sample } = JSON.parse(line);
+      const { scenario, sample, quiet } = JSON.parse(line);
+      if (quiet) { // A subagent's reply takes two seconds.
+        for (const end = performance.now() + 40_000; performance.now() < end && performance.now() - lastRequest < 4_000;)
+          await new Promise(resolve => setTimeout(resolve, 100));
+        send({ event: "quiet" });
+        continue;
+      }
       if (scenario) {
         turn = { scenario, requests: 0, tools: 0, failed: "" };
         send({ event: "ready" });
@@ -271,6 +302,9 @@ function start() {
       }
       const done = row;
       done.active = performance.eventLoopUtilization(load).active - (overhead - charged);
+      beat();
+      done.freeze = freeze;
+      freeze = 0;
       row = fresh();
       const held = sample ? await alive() : undefined;
       send({ event: "phase", ...done, alive: held, inventory, peakMiB: process.resourceUsage().maxRSS / 1024 });
@@ -282,6 +316,9 @@ function start() {
   return {
     faux, script, send,
     reloaded() { previous = undefined; },
+    isMain(ctx: any) { return ctx.sessionManager.getSessionId() === main; },
+    // Pi can ask for the same frame twice.
+    frame() { if (!drawn) { row.frames++; drawn = true; setImmediate(() => { drawn = false; }); } },
     tool(event: any) {
       if (!event.isError) turn.tools++;
       else turn.failed ||= (event.result?.content ?? []).map((c: any) => c.text ?? "").join(" ").slice(0, 200);
@@ -293,11 +330,12 @@ const KEY = Symbol.for("pi-extcheck");
 export default function probe(pi: any) {
   const state = ((globalThis as any)[KEY] ??= start()) as ReturnType<typeof start>;
   pi.registerProvider(state.faux.provider);
-  pi.on("before_agent_start", () => { state.faux.setResponses(state.script()); });
-  pi.on("tool_execution_end", (event: any) => { state.tool(event); });
+  pi.on("before_agent_start", (_event: any, ctx: any) => { if (state.isMain(ctx)) state.faux.setResponses(state.script()); });
+  pi.on("tool_execution_end", (event: any, ctx: any) => { if (state.isMain(ctx)) state.tool(event); });
   pi.on("session_start", (event: any, ctx: any) => {
+    if (!state.isMain(ctx)) return;
     state.reloaded();
-    ctx.ui.setWidget("extcheck", (tui: any) => ({ render: () => [`XC-READY:${tui.terminal.columns}`], invalidate() {} }));
+    ctx.ui.setWidget("extcheck", (tui: any) => ({ render: () => { state.frame(); return [`XC-READY:${tui.terminal.columns}`]; }, invalidate() {} }));
     state.send({ event: "start", reason: event.reason });
   });
 }

@@ -22,12 +22,12 @@ ADVICE = {
     'getContextUsage': 'ctx.getContextUsage() can rebuild the context. Call it rarely and keep the result.',
 }
 BLOCKING = ('readFileSync', 'readdirSync', 'statSync', 'writeFileSync', 'appendFileSync')
-PER_TURN = ('reply', 'typing', 'tools', 'stream', 'reply after reload', 'resize', 'idle')
+PER_TURN = ('reply', 'typing', 'tools', 'stream', 'reply after reload', 'resize', 'idle', 'call', 'idle after call')
 WHEN = {
     'reply': ('after every reply', 'for one reply'), 'typing': ('while typing', 'for 13 keys'),
     'tools': ('when tools run', 'for a reply with 3 tool calls'), 'stream': ('while a reply streams', 'for one long reply'),
     'reply after reload': ('after a reload', 'for one reply'), 'resize': ('when the window is resized', 'for 2 resizes'),
-    'idle': ('while idle', 'in 1.5 seconds'),
+    'idle': ('while idle', 'in 1.5 seconds'), 'call': ('while its tool runs', 'for one call'), 'idle after call': ('while idle after its tool ran', 'in 1.5 seconds'),
 }
 RELOADS = ('reload 1', 'reload 2', 'reload 3')
 # Longer than any sensible fixed limit an extension puts on its own reads would hide.
@@ -180,11 +180,14 @@ def deep_session(target, entries):
             content = [{'type': 'text', 'text': f'sample {i}'}]
             message = dict(role='user', content=content, timestamp=1) if i % 2 == 0 else dict(
                 role='assistant', content=content, api='faux', provider='faux', model='bench', usage=usage, stopReason='stop', timestamp=1)
+            if i == entries - 5:  # A tool call that was interrupted. Extensions must not take it for a running one.
+                message.update(role='assistant', api='faux', provider='faux', model='bench', usage=usage, stopReason='toolUse', timestamp=1, content=[
+                    {'type': 'toolCall', 'id': 'interrupted', 'name': 'bash', 'arguments': {'command': 'sleep 100'}}])
             add(i, f'e{i-1}' if i else None, type='message', message=message)
         add(entries, f'e{entries-1}', type='compaction', firstKeptEntryId=f'e{entries-10}', tokensBefore=90000, summary='Checked earlier samples.')
 
 
-def run(work, name, extensions, session, plain=False, heap=None, drop=None, tmp=None):
+def run(work, name, extensions, session, plain=False, heap=None, drop=None, tmp=None, call=None):
     """One Pi in its own sandbox. Returns the driver's result."""
     room = work / name
     box = room / 'box'
@@ -195,7 +198,7 @@ def run(work, name, extensions, session, plain=False, heap=None, drop=None, tmp=
     else:
         (box / 'tmp').mkdir()
     # Unix socket paths are limited to 108 bytes. /tmp is private to the sandbox.
-    spec = dict(socket='/tmp/xc.sock', session=str(session), plain=plain, drop=drop, node=PI['node'], cli=PI['cli'],
+    spec = dict(socket='/tmp/xc.sock', session=str(session), plain=plain, drop=drop, call=call, node=PI['node'], cli=PI['cli'],
                 nodeArgs=[f'--max-old-space-size={heap}'] if heap else [], probe=str(LIB / 'probe.ts'),
                 exit=str(box / 'exit.json'), extensions=[{k: e[k] for k in ('path', 'roots')} for e in extensions])
     (box / 'spec.json').write_text(json.dumps(spec))
@@ -274,20 +277,28 @@ def judge(report, target, against, base, mine, small):
     def passes(phase):
         """Full passes over the history that the extension causes itself, minus those the old version had."""
         out = {}
-        before = {}
-        for key, n in ops(stock, phase).items():
+        before, places = {}, {}
+        place = lambda cause: re.sub(r':\d+', '', label(cause))
+        # How often a tool's own work repeats depends on timing.
+        slack = 1.5 if 'call' in stock and phase in ('call', 'idle after call', 'resize') else 1
+        # Work of a tool can end in any of these phases.
+        late = ('call', 'idle after call', 'resize')
+        for key, n in (item for p in (late if against and 'call' in stock and phase in late else (phase,)) for item in ops(stock, p).items()):
             method, cause = key.split(' <- ', 1)
             if method in HISTORY and outside(key):
                 before[method] = before.get(method, 0) + n
+                places[method, place(cause)] = places.get((method, place(cause)), 0) + n
         for key, n in ops(phases, phase).items():
             method, cause = key.split(' <- ', 1)
             if method in HISTORY and outside(key):
                 out.setdefault(cause, {})[method] = n
         for method, n in before.items():  # Line numbers move between versions, so compare totals.
             total = sum(m.get(method, 0) for m in out.values())
-            if total <= n:
-                for m in out.values():
-                    m.pop(method, None)
+            for cause, m in out.items():
+                same = sum(k.get(method, 0) for c, k in out.items() if place(c) == place(cause))
+                if total <= slack * n or same <= slack * places.get((method, place(cause)), 0):
+                    m[method] = 0
+        out = {c: {k: n for k, n in m.items() if n} for c, m in out.items()}
         return {c: m for c, m in out.items() if m}
 
     causes = {}
@@ -299,7 +310,7 @@ def judge(report, target, against, base, mine, small):
         def cost(phase):
             return sum(phases.get(phase, {}).get('cost', {}).get(c, 0) for c in causes) * HUGE / LONG
         replies = [cost(p) for p in ('reply', 'stream', 'reply after reload') if p in phases]
-        prices = dict(reply=statistics.median(replies) if replies else 0, tools=cost('tools'), typing=cost('typing'), resize=cost('resize'), idle=cost('idle'))
+        prices = dict(reply=statistics.median(replies) if replies else 0, tools=cost('tools'), typing=cost('typing'), resize=cost('resize'), idle=cost('idle'), **{'idle after call': cost('idle after call')}, call=cost('call'))
         opened = any('readSession' in m for where in causes.values() for m in where.values())
         ranked = sorted(causes, key=lambda c: -max(phases[p].get('cost', {}).get(c, 0) for p in causes[c]))
         phase = next(p for p in PER_TURN if any(p in causes[c] for c in ranked))
@@ -329,6 +340,8 @@ def judge(report, target, against, base, mine, small):
         found = {c: max(m.values()) for c, m in passes(phase).items()}
         if found and (phase == 'startup' or not passes('startup')):
             n = sum(found.values())
+            if against and n <= 4:  # Deferred reads can fall into either phase.
+                continue
             report.add('warn' if n > 4 else 'note', f'Reads the whole session history {when} ({plural(n, "time")})', 'From ' + ', '.join(label(c) for c in list(found)[:3]))
     # Work without an extension on the stack, for example through a shared helper.
     for phase in PER_TURN:
@@ -370,7 +383,7 @@ def judge(report, target, against, base, mine, small):
             a, b, c = counts(phases, kind)
             x, _, z = counts(stock, kind)
             if a < b < c and c - a > max(0, z - x):
-                report.add('fail', f'Leaves {kind} behind on every reload', f'{a}, {b}, {c} after reloads 1, 2 and 3. Clean up in session_shutdown.')
+                report.add('warn' if kind == 'process exit listeners' else 'fail', f'Leaves {kind} behind on every reload', f'{a}, {b}, {c} after reloads 1, 2 and 3. Clean up in session_shutdown.')
 
     calls, again = phases.get('reply', {}).get('handlers', {}), phases.get('reply after reload', {}).get('handlers', {})
     doubled = [e for e in again if e in calls and e != 'message_update' and again[e]['n'] >= 2 * calls[e]['n'] + 1]
@@ -387,6 +400,18 @@ def judge(report, target, against, base, mine, small):
         where = ', '.join(f'{busy[p]:.0f} ms {WHEN[p][1]}' for p in busy if busy[p] > 120)
         report.add('fail' if busy[worst] > 300 else 'warn', f'Keeps Pi busy {WHEN[worst][0]}', f'Extra time in which Pi cannot react: {where}')
     # Once can be the first compilation or a preload. Twice is what users get.
+    if 'call' in phases and 'call' in short:
+        old = stock.get('call', {}).get('freeze', 0)
+        freeze = phases['call']['freeze'] if old else min(p['call']['freeze'] for p in (phases, short))
+        if freeze > max(100, 1.5 * old):
+            report.add('fail' if freeze > 500 else 'warn', f'Freezes Pi for {freeze:.0f} ms while its tool runs', f'The old version: {old:.0f} ms' if old else '')
+        elif old > max(100, 1.5 * freeze):
+            report.add('note', f'The longest freeze while its tool runs went from {old:.0f} to {freeze:.0f} ms')
+    for phase in ('idle', 'idle after call'):
+        if phase in phases and phase in short:
+            frames, usual = min(p[phase]['frames'] for p in (phases, short)), stock.get(phase, stock['idle'])['frames']
+            if frames > usual + 3:
+                report.add('warn', f'Keeps redrawing the screen {WHEN[phase][0]}', f'{frames} redraws {WHEN[phase][1]}. Every redraw runs all render functions again.')
     slow = {}
     for p in phases.values():
         for event, h in p['handlers'].items():
@@ -398,7 +423,7 @@ def judge(report, target, against, base, mine, small):
     if all(r in p for p in (phases, short, stock) for r in RELOADS):
         extra = min(min(p[r]['active'] for r in RELOADS[1:]) for p in (phases, short)) - min(stock[r]['active'] for r in RELOADS[1:])
         if extra > 500:
-            report.add('warn', f'Loads slowly: {extra / 1000:.1f} seconds more for every start and reload on this machine')
+            report.add('warn', f'Adds {extra:.0f} ms to every reload on this machine')
     programs = {p: sum(phases[p]['programs'].values()) for p in ('typing', 'reply', 'stream', 'idle') if p in phases and sum(phases[p]['programs'].values())}
     if programs:
         phase = next(iter(programs))
@@ -437,6 +462,30 @@ def judge(report, target, against, base, mine, small):
                        'Largest: ' + ', '.join(f'{name} {n:+,}' for n, name in top if n > 200))
 
 
+def launches(report, work, target, against, sessions):
+    """Time to the first screen. The first launch only compiles."""
+    file = sessions / 'launch' / 'session.jsonl'
+    file.parent.mkdir()
+    deep_session(file, 200)
+    times = {'before': [], 'extension': []}
+    sides = {'before': [against] if against else [], 'extension': [target]}
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        for i in range(6):  # Both sides at once, so that other load on the machine slows both.
+            jobs = {name: pool.submit(run, work, f'launch-{name}-{i}', side, file, plain='launch', tmp=work / f'cache-{name}') for name, side in sides.items()}
+            results = {name: job.result() for name, job in jobs.items()}
+            if any('failed' in r for r in results.values()):
+                return
+            if i:
+                for name, r in results.items():
+                    times[name].append(r['phases']['launch'])
+    extra = sorted(b - a for a, b in zip(times['before'], times['extension']))
+    middle = statistics.median(extra)
+    if extra[1] > 50:  # At least four of five rounds.
+        report.add('warn' if middle > 300 or against else 'note', f'Adds {middle:.0f} ms to every start', f'From {min(times["before"]):.0f} to {min(times["extension"]):.0f} ms on this machine, once compiled')
+    elif against and extra[3] < -50:
+        report.add('note', f'Starts {-middle:.0f} ms faster')
+
+
 def check(args, work, target, against, report):
     sessions = work / 'sessions'
     sessions.mkdir()
@@ -447,8 +496,8 @@ def check(args, work, target, against, report):
         deep_session(file, entries)
         return run(work, name, extensions, file, **options)
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        jobs = [pool.submit(go, 'before', [against] if against else [], LONG), pool.submit(go, 'extension', [target], LONG),
-                pool.submit(go, 'short', [target], SHORT)]
+        jobs = [pool.submit(go, 'before', [against] if against else [], LONG, call=args.call if against else None),
+                pool.submit(go, 'extension', [target], LONG, call=args.call), pool.submit(go, 'short', [target], SHORT, call=args.call)]
         base, mine, small = (j.result() for j in jobs)
     if 'failed' in base:
         die(f'the comparison run failed: {base["failed"]}')
@@ -463,6 +512,8 @@ def check(args, work, target, against, report):
     for problem in [p for p in dict.fromkeys(mine['problems'] + small['problems']) if p not in base['problems']]:
         report.add('unclear', 'The extension changed what the test does, so part of it was not measured', problem)
     judge(report, target, against, base, mine, small)
+    if 'failed' not in mine and 'failed' not in small:
+        launches(report, work, target, against, sessions)
     # Prove what a gate costs by taking away that one subscription.
     gates = lambda result: {k.split(':')[1] for p in result['phases'].values() if p for k in p['ops'] if k.startswith('_buildBoundaryContext <- gate:')}
     for gate in sorted(gates(mine) - gates(base))[:2]:
@@ -565,6 +616,8 @@ def bench(args, work, target, against, report):
 def main():
     parser = argparse.ArgumentParser(prog='pi-extcheck', description=__doc__, epilog='Exit codes: 0 nothing found, 1 problems found, 2 inconclusive, 3 the check itself failed.')
     parser.add_argument('extension', help='extension file, package directory or npm:NAME')
+    parser.add_argument('--call', metavar="'TOOL JSON'", help='also run this tool of the extension, in the sandbox. Subagents get a scripted model')
+    parser.add_argument('--times', type=int, default=1, metavar='N', help='make N of these calls at once')
     parser.add_argument('--against', metavar='OLD', help='compare with an older version instead of plain Pi')
     parser.add_argument('--bench', choices=SIZES, help='measure time instead of counting work: normal, big (583 MB) or huge (4.1 GB) session')
     parser.add_argument('--pairs', type=int, default=6, help='benchmark rounds, doubled once if inconclusive (default 6)')
@@ -577,6 +630,12 @@ def main():
     if sys.platform != 'linux':
         die('needs Linux')
     global PI
+    if args.call:
+        name, _, given = args.call.partition(' ')
+        try:
+            args.call = dict(name=name, args=json.loads(given or '{}'), times=max(1, args.times))
+        except ValueError as error:
+            die(f'--call needs a tool name and JSON arguments: {error}')
     PI = locate(args.pi)
     target, against = extension(args.extension), extension(args.against) if args.against else None
     report = Report()

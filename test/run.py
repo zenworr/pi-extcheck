@@ -15,6 +15,8 @@ EXPECT = {
     'clean-upper': (0, [], 0),
     'clean-preload': (0, [], 0),
     'programs': (0, ['Starts programs after every reply', '1 program for one reply', 'true from programs.ts:3'], 1),
+    'redraws': (0, ['Keeps redrawing the screen while idle'], 1),
+    'load': (0, ['to every start'], 1),
     'boundary': (1, ['after every reply', 'boundary.ts:2', 'message_end', 'this work is gone'], 1),
     'settle': (1, ['after every reply', 'settle.ts:1', 'agent_settled'], 1),
     'footer': (1, ['after every reply', 'footer.ts:4'], 1),
@@ -28,8 +30,8 @@ EXPECT = {
     'busy': (1, ['Keeps Pi busy while typing'], 1),
     'input': (1, ['Keeps Pi busy while typing'], 1),
     'updates': (1, ['Keeps Pi busy while a reply streams'], 1),
-    'leak': (1, ['Leaves timers behind', 'Leaves event listeners behind'], 2),
-    'unref': (1, ['Leaves timers behind', 'Leaves event listeners behind'], 2),
+    'leak': (1, ['Leaves timers behind', 'Leaves process SIGUSR2 listeners behind'], 2),
+    'unref': (1, ['Leaves timers behind', 'Leaves stdin data listeners behind'], 2),
     'cache': (1, ['earlier parts of the conversation', 'message 1 of'], 1),
     'context': (1, ['earlier parts of the conversation'], 1),
     'payload': (1, ["the request's other fields"], 1),
@@ -118,7 +120,15 @@ def bench(d):
     return expect(call(HERE / 'extensions/provider-slow.ts', '--bench', 'normal', '--pairs', '3'), 1, 'Reply got worse')
 
 
-PACKAGES = {f.__name__: f for f in (spaces, dependencies, absent, against, bench)}
+def tool(d):
+    """--call runs the extension's own tool. Without it, its problems stay hidden."""
+    path = HERE / 'extensions/tool.ts'
+    return (expect(call(path), 0) or expect(call(path, '--call', 'slow {"ms": 200}'), 0, 'Freezes Pi for 2')
+            or expect(call(path, '--call', 'slow {"ms": 1}'), 0) or expect(call(path, '--call', 'slow {"ms": -1}'), 2, 'broken on purpose')
+            or expect(call(path, '--call', 'slow {"ms": 200}', '--times', '4'), 1, 'Freezes Pi'))
+
+
+PACKAGES = {f.__name__: f for f in (tool, spaces, dependencies, absent, against, bench)}
 
 
 names = sys.argv[1:] or [*EXPECT, *PACKAGES]
