@@ -11,6 +11,19 @@ pi-extcheck ./my-extension.ts --bench huge    # timing in a 4.1 GB session, a fe
 
 It starts the installed Pi in a real terminal with a scripted model and a synthetic session. It types, asks for replies, runs tools, streams, resizes, reloads three times and quits, then compares the result with plain Pi.
 
+## Quick start
+
+On Linux with [Pi](https://pi.dev) 1.11 installed, clone the repository. There is no build step or Python package to install.
+
+```sh
+git clone https://github.com/zenworr/pi-extcheck.git
+cd pi-extcheck
+./pi-extcheck test/extensions/clean.ts     # expect exit 0
+./pi-extcheck test/extensions/boundary.ts  # deliberately expensive, expect exit 1
+```
+
+Keep the checkout together. To run `pi-extcheck` from another directory, add the checkout directory to `PATH` or symlink its executable into a directory on `PATH`. If Pi isn't detected, use `--pi /path/to/pi-coding-agent/dist/bundle/cli.js` with `node` on `PATH`. No model credentials are needed.
+
 ## While you work
 
 `--watch` keeps a started Pi waiting just before it loads extensions. After a save, that Pi loads the new code and answers two prompts, so errors and extra passes over the history show up in well under a second. This is a first impression, not a verdict. The whole check runs at the same time and decides.
@@ -21,7 +34,7 @@ An empty `turn_end` handler makes Pi copy the whole session after every reply. I
 
 The default check counts how often Pi goes through the session's history, with and without the extension. One extra pass per reply is a finding at any speed, which is why it only needs a small session.
 
-Commands and tools don't run by default. `--call` runs one tool of the extension, still inside the sandbox. Subagents in the same process get a scripted model, so nothing is sent or paid for:
+The standard check doesn't invoke extension commands or tools by name. `--call` runs one tool of the extension, still inside the sandbox. Subagents in the same process get a scripted model, so nothing is sent or paid for:
 
 ```sh
 pi-extcheck ./my-agents --call 'Agent {"description":"test","prompt":"say hi"}' --times 64
@@ -115,13 +128,13 @@ Tips: grow the content through real tool calls. Let every sample do the same wor
 
 ## What a clean result doesn't mean
 
-- **Commands and tools aren't run unless you name one with `--call`**, because they could delete or publish something. The report lists them, along with events that never happened. If the extension replaces Bash, its version does run.
+- **The standard check lists commands, tools and events it did not exercise.** It runs Bash, including a replacement provided by the extension. Scenarios run automatically unless marked `slow` and can invoke other commands and tools.
 - **The standard check doesn't judge whether the extension does its job**, only what it costs. A scenario can check that. Neither says anything about security.
 - **It tests the extension alone.** It doesn't cover your other extensions, compaction, or anything you have to open or start first, such as viewers and a load of 1,000 agents. Write a scenario for those.
 
 ## Safety
 
-The extension runs without network access, in its own process and mount namespaces. It sees the system, Node, Pi, its own files and the `node_modules` directories it can import from, all read-only, plus a temporary directory. Your home directory, credentials and sessions aren't there. This guards against accidents and snooping. It isn't a security boundary for code you believe is hostile.
+The extension runs without network access, in its own process and mount namespaces. It sees the system, Node, Pi, its own files and the `node_modules` directories it can import from, all read-only, plus a temporary directory. It does not mount your whole home directory. Files inside the package and its dependencies are visible, so keep secrets out of those directories. The `npm:` download happens on the host before the sandbox starts. This guards against accidents and snooping. It isn't a security boundary for code you believe is hostile.
 
 ## What it doesn't cover
 
@@ -129,10 +142,16 @@ Skills, MCP servers and Pi without its terminal, including subagents that run as
 
 ## Requirements
 
-Linux with unprivileged user namespaces, Python 3.11 or newer and Pi 1.11. It counts by patching Pi's internals. If one is missing after a Pi update, it stops with an error. It can't notice a new expensive path in Pi, so review `HISTORY` in `host/findings.py` and `sandbox/counters.ts` for each new minor version.
+Linux 5.12+ with unprivileged user namespaces, `unshare`, `setpriv` and `pivot_root` (util-linux), system Python 3.11+ and a Node installation of Pi 1.11. Tested with Node 24 and Pi 1.11.0. Some containers and distributions restrict user namespaces; the checker cannot run there without support for nested namespaces and mounts.
+
+It counts by patching Pi's internals. If one is missing after a Pi update, it stops with an error. It can't notice a new expensive path in Pi, so review `HISTORY` in `host/findings.py` and `sandbox/counters.ts` for each new minor version.
 
 ## Development
 
 `pi-extcheck` reads the arguments. `host/` runs outside the sandbox: it plans the runs and judges the results. `sandbox/` runs inside: `driver.py` owns the terminal and the clock, `stage.py` does what a scenario asks for, and `probe.ts` is loaded into Pi. They exchange `spec.json` and `result.json`, described in [`host/sandbox.py`](host/sandbox.py). A new rule of the standard check is one function in [`host/check.py`](host/check.py).
 
-`test/logic.py` tests the rules with made-up results, in under a second. `test/run.py` runs the checker on 40 small extensions with a known result, on a few package layouts, on example scenarios, and on scenarios that are broken in different ways. It takes about 40 seconds with 24 threads and a few minutes with 8. `test/run.py NAME...` runs only some of them. Some findings depend on time, so a test that fails is repeated alone, and the output says so.
+`test/logic.py` tests the rules with made-up results, in under a second. `test/run.py` runs the checker on small extensions with a known result, on a few package layouts, on example scenarios, and on scenarios that are broken in different ways. It takes about 40 seconds with 24 threads and a few minutes with 8. `test/run.py NAME...` runs only some of them. Some findings depend on time, so a test that fails is repeated alone, and the output says so.
+
+## License
+
+[MIT](LICENSE). The synthetic session generator in `sandbox/fixture.mjs` is shared with [Bitter Pi](https://github.com/zenworr/bitter-pi) under the same license.
