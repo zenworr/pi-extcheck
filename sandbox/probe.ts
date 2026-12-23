@@ -14,6 +14,8 @@ const spec = JSON.parse(fs.readFileSync(process.env.XC_SPEC!, "utf8")); // Descr
 export interface Host {
   counters: Counters;
   counting: boolean;
+  /** Makes each redraw take longer, for --prove. */
+  slowFrame: number;
   inventory: object;
   /** The session on the screen, and prompts and commands it is working on. */
   main: { session: any; prompts: Set<Promise<unknown>> };
@@ -60,7 +62,7 @@ async function start() {
   const isMain = (session: string) => kindOf(session) === "main";
   const counters = createCounters({ session: () => runtime?.session.sessionFile ?? spec.session, inside });
   const inventory = { loaded: [] as string[], companions: [] as string[], events: [] as string[], commands: [] as string[], tools: [] as string[] };
-  const host: Host = { counters, counting: spec.count, inventory, send, problem: text => log("problem", text),
+  const host: Host = { counters, counting: spec.count, slowFrame: 0, inventory, send, problem: text => log("problem", text),
     main: { get session() { return runtime.session; }, prompts } };
   let quit = () => {}, size = { columns: 0, rows: 0 };
 
@@ -215,7 +217,7 @@ async function start() {
           const { columns, rows } = tui.terminal;
           if (columns !== size.columns || rows !== size.rows) setImmediate(send, { event: "size", columns, rows });
           size = { columns, rows };
-          for (const end = performance.now() + spec.slowFrame; performance.now() < end;); // --prove
+          for (const end = performance.now() + host.slowFrame; performance.now() < end;);
           return [`XC-READY:${columns}x${rows}`];
         },
         invalidate() {},

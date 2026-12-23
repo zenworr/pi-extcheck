@@ -9,7 +9,7 @@ spec.json, from here to driver.py and the probe:
   session      the saved session Pi opens. project: the directory Pi works in
   extensions   path and roots of each
   call         check: the tool to call, its args, and how many times
-  scenario, size, timeout, swallowKeys, slowFrame, script                      for scenarios, and what they say about Pi:
+  scenario, size, timeout, swallowKeys, slowFrames, script                     for scenarios, and what they say about Pi:
   settings, flags, env, builtin, model, trust, contextFiles, files, companions, parts, starting
   node, cli, nodeArgs, probe, socket, log                                      how to start
 
@@ -36,7 +36,7 @@ SLOTS = threading.BoundedSemaphore(max(2, (os.cpu_count() or 2) * 3 // 4))
 INSIDE = Path(__file__).resolve().parents[1] / 'sandbox'
 # Unix socket paths are limited to 108 bytes. /tmp is private to the sandbox.
 COMPILED = ('jiti', 'node-compile-cache')
-DEFAULTS = dict(count=False, prime=False, gate=None, socket='/tmp/xc.sock', call=None, scenario=None, size=0, timeout=300, swallowKeys=None, slowFrame=0,
+DEFAULTS = dict(count=False, prime=False, gate=None, socket='/tmp/xc.sock', call=None, scenario=None, size=0, timeout=300, swallowKeys=None, slowFrames={},
                 script=None, settings={}, flags={}, env={}, builtin=[], model='bench', trust='deny', contextFiles=False, files={}, parts=1, starting=False)
 
 

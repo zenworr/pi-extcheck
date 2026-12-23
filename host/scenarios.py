@@ -296,7 +296,7 @@ def judge_rest(runner, rows, old):
         cost = cost_in_huge_session({cause: methods}, counted, spent, max(DEFAULT_ENTRIES, runner.sessions[runner.last].entries)) / times
         work = passes_of(runner.versions['new'], sources, cause, methods, 'in all')
         where, price = f'Goes through the whole session history in {REST}', f'In a 4 GB session roughly {about(cost)} each time'
-        if excuse := findings.excuse(sources.short(cause)):
+        if excuse := findings.excuse(work):
             findings.add('note', f'Accepted history passes in {REST}', work, excuse['why'])
         else:
             findings.add('fail' if cause.startswith('gate:') and cost >= NOTICEABLE_MS else 'warn', where, price, work)
@@ -363,14 +363,14 @@ def prove(runner, table):
             silent = runner.run(runner.last, [runner.versions['new']], swallowKeys=name)
             # Another failure proves nothing about these keys, and neither does one the scenario ignores.
             expect(f'the keys in "{name}" do nothing', silent['keysMissed'] and bool(silent['failed'] or silent['problems']))
-    # Slow down redraws at the large size only, by a bit more than the limits allow.
+    # Slow down redraws at the large size only, each measurement by a bit more than its limit allows.
     rule = 'growthMs' if runner.last else 'ms'
     budgets = {name: limits.get(name, {}).get(rule, verdicts.GROWTH_MS if runner.last else None)
                for name, measured in table.items() if measured.kind in ('key', 'typing') or name in runner.pressed}
     budgets = {name: ms for name, ms in budgets.items() if ms is not None}
     if budgets:
         try:
-            slowed = runner.measure(1, {}, ['new'], slowFrame=1.5 * max(budgets.values()) + 5)
+            slowed = runner.measure(1, {}, ['new'], slowFrames={name: 1.5 * ms + 5 for name, ms in budgets.items()})
             for name in budgets:
                 found = verdicts.judge(name, slowed[name], runner.scenario.sizes, limits.get(name, {}))
                 expect(f'redraws are slower in "{name}"', any(v.rule == rule and v.level == 'fail' for v in found))

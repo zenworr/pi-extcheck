@@ -80,7 +80,7 @@ export interface Scenario {
   limits?: Record<string, Limit>;
   /**
    * Costs that are fine here. They stay in the report. `finding` is the source file of a history pass, such as
-   * "src/info.ts", or part of a warning's title. Problems can't be accepted by title.
+   * "src/info.ts", an event such as "listens for turn_end", or part of a warning's title. Problems can't be accepted by title.
    */
   accept?: { finding: string; why: string }[];
   /** Seconds for one run. Default: 120. */

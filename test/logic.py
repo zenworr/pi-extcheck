@@ -272,14 +272,14 @@ class ScenarioRules(unittest.TestCase):
         def attentive(side, index, options):
             if options.get('swallowKeys'):
                 return played(keysMissed=True, problems=[dict(phase=None, text='timed out')])
-            return played(None, None, 'key', [2 + options.get('slowFrame', 0)] * 3, **({} if side else dict(failed='nothing there')))
+            return played(None, None, 'key', [2 + options.get('slowFrames', {}).get('x', 0)] * 3, **({} if side else dict(failed='nothing there')))
         self.assertEqual(list(self.prove(attentive)), ['note'])
         self.assertEqual(len(self.prove(lambda *_: played())['unclear']), 3)
         ignores = lambda side, index, options: attentive(side, index, options) | (dict(problems=[]) if options.get('swallowKeys') else {})
         self.assertEqual(self.prove(ignores)['unclear'], ['Not noticed: the keys in "x" do nothing'])
         unrelated = lambda side, index, options: attentive(side, index, options) | (dict(keysMissed=False) if options.get('swallowKeys') else {})
         self.assertEqual(self.prove(unrelated)['unclear'], ['Not noticed: the keys in "x" do nothing'], 'it failed for another reason')
-        breaks = lambda side, index, options: attentive(side, index, options) | (dict(failed='did not quit') if options.get('slowFrame') else {})
+        breaks = lambda side, index, options: attentive(side, index, options) | (dict(failed='did not quit') if options.get('slowFrames') else {})
         self.assertEqual(sorted(self.prove(breaks)), ['note', 'unclear'], 'our own sabotage is no fault of the extension')
 
 

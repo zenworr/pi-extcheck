@@ -78,19 +78,28 @@ export function createCounters({ session, inside }: { session(): string; inside(
   }
 
   let depth = 0; // Only the outermost call is timed, it includes the others.
+  let own = false; // Whether that call is about a subagent's session. Its length has nothing to do with the user's.
   function countCalls(target: any, method: string, options: { gate?(args: any[]): string; size?(result: any): number; every?: number } = {}) {
     const original = target?.[method], { every = 1 } = options;
     if (typeof original !== "function") throw unsupported(`${method} is missing`);
     let calls = 0;
     target[method] = function (this: any, ...args: any[]) {
       if (++calls % every) return original.apply(this, args);
+      if (!depth) {
+        const file = (this.sessionManager ?? this).getSessionFile?.();
+        own = file !== undefined && file !== session();
+      }
+      if (own) {
+        depth++;
+        try { return original.apply(this, args); } finally { depth--; }
+      }
       const gate = options.gate?.(args), charged = depth ? undefined : row, from = performance.now() - overhead;
       let result: any;
       depth++;
       try { result = gate ? context.run(gate, () => original.apply(this, args)) : original.apply(this, args); } finally { depth--; }
       const ms = performance.now() - overhead - from;
       if (charged && ms > 0.01) { const by = gate ?? cause(); charged.cost[by] = (charged.cost[by] ?? 0) + ms; }
-      // Subagents have short sessions of their own.
+      // Subagents in memory have short sessions of their own.
       const entries = (this.sessionManager ?? this).fileEntries?.length ?? Infinity;
       if (Math.min(entries, options.size?.(result) ?? Infinity) >= SHORT_HISTORY) add(row.ops, method, gate ?? cause(), every);
       return result;

@@ -72,7 +72,7 @@ function driverRequests(send: Host["send"]) {
 interface Measurement { swallowKeys: boolean; presses: number[]; pressed: boolean; waited: boolean }
 interface Stream { opened: PromiseWithResolvers<OpenReply>; name: string; agent: boolean; expected: boolean }
 
-export function scenarioScript(scenario: Scenario, spec: { size: number; project: string; swallowKeys?: string }, host: Host): Script {
+export function scenarioScript(scenario: Scenario, spec: { size: number; project: string; swallowKeys?: string; slowFrames: Record<string, number> }, host: Host): Script {
   const driver = driverRequests(host.send), stopped = Promise.withResolvers<void>();
   let valid = true, checks = 0, // Whether anything was shown to have happened
      leaving: string[] = [];
@@ -88,7 +88,8 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
     if (current) throw Error(`${name} started while another measurement was running`);
     const measurement = current = { swallowKeys: spec.swallowKeys === name, presses: [], pressed: false, waited: false };
     outside.push(host.counters.cut());
-    try { windows[name] = { ...await body(current), work: host.counters.cut(), pressed: measurement.pressed }; } finally { current = undefined; }
+    host.slowFrame = spec.slowFrames[name] ?? 0;
+    try { windows[name] = { ...await body(current), work: host.counters.cut(), pressed: measurement.pressed }; } finally { current = undefined; host.slowFrame = 0; }
   }
 
   const barriers = lazily(() => ({ open: Promise.withResolvers<void>(), opened: false, here: 0, arrivals: new Set<() => void>() }));
