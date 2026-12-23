@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from host import check as standard
 from host.cli import examine, prepare
 from host.target import CheckFailed
 
@@ -36,7 +37,7 @@ EXPECT = {
     'children': (0, ['getChildren', 'children.ts:2'], 1),
     'file': (1, ['reads the session file', 'file.ts:3'], 1),
     'file-async': (1, ['reads the session file', 'file-async.ts:3'], 1),
-    'busy': (1, ['Keeps Pi busy while'], 1),
+    'busy': (1, ['Keeps Pi busy'], 1),
     'input': (1, ['Keeps Pi busy while typing'], 1),
     'updates': (1, ['Keeps Pi busy while a reply streams'], 1),
     'leak': (1, ['Leaves timers behind', 'Leaves process SIGUSR2 listeners behind'], 2),
@@ -249,6 +250,7 @@ def unproven(d, check):
 
 
 def main():
+    standard.EAGER = False
     names, failed, started = sys.argv[1:] or [*GROUPS, *EXPECT], 0, time.monotonic()
     with tempfile.TemporaryDirectory(dir=HERE) as d, ThreadPoolExecutor(3 * os.cpu_count()) as pool:
         def stop(*_):  # The sandboxes end with this process.

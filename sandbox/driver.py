@@ -377,23 +377,23 @@ class Stage:
 
     def __init__(self, t, spec):
         self.t, self.timeout, self.typing, self.shown = t, spec['timeout'], None, set()
-        self.freeze = 60 if spec['nodeArgs'] else 10  # A huge session can block Pi for long.
+        self.freeze = 60 if spec['nodeArgs'] else 5  # A huge session can block Pi for long.
         self.patience = 3 if spec['swallowKeys'] or not spec['extensions'] else min(30, self.timeout)
 
     def play(self):
         """Returns what the scenario measured."""
         t, end = self.t, now() + self.timeout
-        heartbeat = now() + 5
+        heartbeat = now() + 1
         t.send('run')
         while not (finished := t.take('finished')):
             if request := t.take('do'):
                 self.answer(request)
-                heartbeat = now() + 5
+                heartbeat = now() + 1
             elif self.typing and now() >= self.typing.due:
                 self.typing.edit(t, self.timeout)
             elif not self.typing and now() > heartbeat:  # Typing notices a freeze itself.
                 require_life(t, 'It was busy with the scenario', self.freeze)
-                heartbeat = now() + 5
+                heartbeat = now() + 1
             elif now() > end:
                 raise Failed(f'the scenario did not finish within {self.timeout} seconds')
             else:

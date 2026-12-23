@@ -1,7 +1,7 @@
 """The standard check. It compares amounts of work, not time: an extra pass over the history is a finding at any speed."""
 import json, shutil, statistics, tempfile, threading
 from concurrent.futures import ThreadPoolExecutor
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path
 
 from .findings import (HISTORY, NOTICEABLE_MS, Sources, Stop, about, added_passes, cost_in_huge_session, history, new_errors, plural,
@@ -390,20 +390,24 @@ def plain_run(sandbox):
         return result
 
 
+EAGER = True  # The test suite has other work for the processor.
+
+
 def check(sandbox, target, against, report, call=None):
     """Returns the details for the report and the raw results."""
     # The group ends first, so that the pool doesn't wait for what nobody needs.
     with ThreadPoolExecutor(4) as pool, sandbox.group() as sandbox:
         # Everything starts now, even what most checks turn out not to need. That costs work, but no time.
+        extra = (lambda work: pool.submit(work).result) if EAGER else cache
         new = pool.submit(run_one, sandbox, 'new', [target], LONG, call)
         old = pool.submit(run_one, sandbox, 'old', [against], LONG, call) if against else pool.submit(plain_run, sandbox)
-        starts = pool.submit(start_times, sandbox, target, against)
-        again = pool.submit(run_one, sandbox, 'short', [target], SHORT, call)
+        starts = extra(lambda: start_times(sandbox, target, against))
+        again = extra(lambda: run_one(sandbox, 'short', [target], SHORT, call))
         new, old = new.result(), old.result()
 
         def short():
-            usable(again.result(), 'short', report)
-            return again.result()
+            usable(again(), 'short', report)
+            return again()
         finished, comparison = usable(new, 'long', report), None
         # Also when both versions have the same problem: what didn't run can't be compared.
         if usable(old, 'long', report, 'the old version' if against else 'plain Pi'):
@@ -413,7 +417,7 @@ def check(sandbox, target, against, report, call=None):
             describe_call(call, [new['phases'][p] for p in ('call', 'idle after call') if p in new['phases']], report)
         if finished and comparison:
             try:
-                for finding in starts.result():
+                for finding in starts():
                     report.add(*finding)
             except Stop as stop:
                 report.add(*stop.args)
