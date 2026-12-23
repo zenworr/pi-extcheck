@@ -1,10 +1,11 @@
 """Runs Pi in a sandbox, once per call. Everything inside is in sandbox/.
 
 spec.json, from here to driver.py and the probe:
-  mode         check: the standard check. bench: typical times. launch: time to the first screen.
+  mode         check: the standard check. preview: only two replies. bench: typical times. launch: time to the first screen.
                scenario: play one. describe: read a scenario. session: run a scenario's session script
   count        patch Pi to count work. It makes Pi slower, so runs that measure time don't
   prime        save what was compiled, for the launches after this one
+  gate         preview: a pipe. Pi waits for a byte before it loads the extension
   session      the saved session Pi opens
   extensions   path and roots of each
   call         check: the tool to call, its args, and how many times
@@ -29,11 +30,11 @@ from pathlib import Path
 from .target import CheckFailed, cache_directory, exposes_home, outermost
 
 # More Pis at once would only slow each other down and spoil the times.
-SLOTS = threading.BoundedSemaphore(max(2, os.cpu_count() or 2))
+SLOTS = threading.BoundedSemaphore(max(2, (os.cpu_count() or 2) * 3 // 4))
 INSIDE = Path(__file__).resolve().parents[1] / 'sandbox'
 # Unix socket paths are limited to 108 bytes. /tmp is private to the sandbox.
 COMPILED = ('jiti', 'node-compile-cache')
-DEFAULTS = dict(count=False, prime=False, socket='/tmp/xc.sock', call=None, scenario=None, size=0, timeout=300, swallowKeys=None, slowFrame=0,
+DEFAULTS = dict(count=False, prime=False, gate=None, socket='/tmp/xc.sock', call=None, scenario=None, size=0, timeout=300, swallowKeys=None, slowFrame=0,
                 script=None, settings={}, builtin=[])
 
 
@@ -60,7 +61,7 @@ def stop_everything():
 class Sandbox:
     def __init__(self, pi, work, keep=False):
         self.pi, self.work, self.keep, self.numbers = pi, work, keep, itertools.count(1)
-        self.live, self.closed = set(), False
+        self.live, self.children, self.closed = set(), [], False
         parts = [str(pi), *(f'{f.name}\n{f.read_text()}' for f in sorted(INSIDE.iterdir()) if f.is_file())]
         # What only depends on Pi and on this check. Only runs without an extension write to it.
         self.saved = cache_directory() / f'plain-{hashlib.sha256("".join(parts).encode()).hexdigest()[:16]}'
@@ -68,14 +69,28 @@ class Sandbox:
     @contextlib.contextmanager
     def group(self):
         """A sandbox whose unfinished runs are stopped at the end."""
-        group = copy.copy(self)
-        group.live, group.closed = set(), False
+        group = self.fork()
         try:
             yield group
         finally:
-            with LOCK:
-                group.closed = True
-                kill(group.live)
+            group.close()
+
+    def fork(self, work=None):
+        """A part that can be stopped alone."""
+        fork = copy.copy(self)
+        fork.work, fork.live, fork.children = work or self.work, set(), []
+        with LOCK:
+            self.children = [c for c in self.children if not c.closed] + [fork]
+            fork.closed = self.closed
+        return fork
+
+    def close(self):
+        """Stops all runs. New ones fail."""
+        with LOCK:
+            self.closed = True
+            kill(self.live)
+            for child in self.children:
+                child.close()
 
     def create_cache(self, place):
         """Starts with what Pi itself needs, so that only the extension is compiled."""
@@ -86,8 +101,8 @@ class Sandbox:
             if (self.saved / name).is_dir():
                 shutil.copytree(self.saved / name, place / name)
 
-    def run(self, mode, session, extensions=(), heap=None, cache=None, **options):
-        """One Pi of its own. With a cache directory, only the first launch compiles the extension."""
+    def run(self, mode, session, extensions=(), heap=None, cache=None, copies=None, **options):
+        """One Pi of its own. With a cache directory, only the first launch compiles the extension. Files in `copies` replace the real ones."""
         room = self.work / f'run-{next(self.numbers)}-{mode}'
         box = room / 'box'
         box.mkdir(parents=True)
@@ -106,18 +121,18 @@ class Sandbox:
         writable = [session.parent.parent if mode in ('scenario', 'session') else session.parent, *([cache] if cache else [])]
         try:
             with SLOTS:
-                result = self.launch(room, outermost(shown), writable, 600 + spec['timeout'])
+                result = self.launch(room, copies, outermost(shown), writable, None if spec['gate'] else 600 + spec['timeout'])
         finally:
             if not self.keep:
                 shutil.rmtree(room, ignore_errors=True)
         require_loaded(result, extensions)
         return result
 
-    def launch(self, room, shown, writable, limit):
+    def launch(self, room, copies, shown, writable, limit):
         python = sys.executable if sys.executable.startswith('/usr/') else '/usr/bin/python3'
         # If this process is killed, the sandbox goes too.
         command = ['setpriv', '--pdeathsig', 'KILL', 'unshare', '--user', '--map-root-user', '--mount', '--net', '--pid', '--ipc', '--uts', '--fork', '--kill-child',
-                   python, '-IS', INSIDE / 'enter.py', room, *shown, '--rw', *writable, '--', python, '-I', INSIDE / 'driver.py']
+                   python, '-IS', INSIDE / 'enter.py', room, copies or '', *shown, '--rw', *writable, '--', python, '-I', INSIDE / 'driver.py']
         with LOCK:
             if self.closed or stopping.is_set():
                 raise Cancelled

@@ -9,6 +9,7 @@ from .findings import Report, Stop
 from .sandbox import Sandbox
 from .sessions import SIZES
 from .show import show
+from .watch import watch
 from .target import CheckFailed, find_extension, locate
 
 
@@ -30,6 +31,7 @@ def arguments(argv):
     parser.add_argument('--prove', action='store_true', help='also break each scenario on purpose, to show that it notices')
     parser.add_argument('--bench', choices=SIZES, help='measure time instead of counting work: normal, big (583 MB) or huge (4.1 GB) session')
     parser.add_argument('--pairs', type=int, default=3, help='rounds of --bench and scenarios, doubled once if inconclusive (default 3)')
+    parser.add_argument('--watch', action='store_true', help='check again after every save, with a first impression at once')
     parser.add_argument('--pi', metavar='CLI', help="Pi's cli.js (default: the installed Pi)")
     parser.add_argument('--json', action='store_true', help='print everything as JSON')
     parser.add_argument('--keep', action='store_true', help='keep the work directory')
@@ -38,6 +40,8 @@ def arguments(argv):
         parser.error('--pairs must be at least 3')
     if sum(map(bool, (args.scenario, args.bench, args.call))) > 1:
         parser.error('--scenario, --bench and --call cannot be combined')
+    if args.watch and (args.bench or args.json or args.extension.startswith('npm:')):
+        parser.error('--watch works with local extensions, and without --bench and --json')
     if args.call:
         name, _, given = args.call.partition(' ')
         try:
@@ -96,6 +100,17 @@ def examine(args, pi, target, found):
     return against, report, details, raw
 
 
+def keep_watching(args, pi):
+    against = find_extension(args.against, pi) if args.against else None
+
+    def whole(sandbox, target):
+        report = Report()
+        details, _ = run(args, sandbox, target, against, report, scenarios.discover(target, args.scenarios))
+        return lambda: show(target, against, pi, report, details, plain_reference=not args.scenario)
+    with tempfile.TemporaryDirectory(prefix='pi-extcheck-', dir=os.environ.get('TMPDIR', '/var/tmp'), ignore_cleanup_errors=True) as work:
+        watch(Sandbox(pi, Path(work)), args.extension, whole)
+
+
 def prepare(argv):
     """Returns the arguments, Pi, the extension and its scenarios."""
     args = arguments(argv)
@@ -115,6 +130,8 @@ def main(argv):
     if args.list:
         print('\n'.join(f'{name}  {file}' for name, file in found.items()) or 'No scenarios')
         return 0
+    if args.watch:
+        return keep_watching(args, pi)
     against, report, details, raw = examine(args, pi, target, found)
     if args.json:
         print(json.dumps(dict(pi=pi.version, extension=str(target.path), findings=report.items, details=details, raw=raw), indent=1))

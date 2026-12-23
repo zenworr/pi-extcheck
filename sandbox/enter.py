@@ -8,7 +8,7 @@ MS_BIND, MS_REC, MS_REMOUNT, MS_RDONLY = 4096, 16384, 32, 1
 AT_FDCWD, AT_RECURSIVE, MOUNT_ATTR_RDONLY, MNT_DETACH = -100, 0x8000, 1, 2
 MOUNT_SETATTR = 442  # The same number on all architectures. Older C libraries have no function for it.
 libc = C.CDLL(None, use_errno=True)
-work, *args = sys.argv[1:]
+work, copies, *args = sys.argv[1:]
 root = work + '/root'
 
 
@@ -29,7 +29,8 @@ def bind(path, ro=True):
     else:
         os.makedirs(os.path.dirname(to), exist_ok=True)
         open(to, 'a').close()
-    mount(path, to, flags=MS_BIND | MS_REC)
+    copy = copies + path
+    mount(copy if copies and os.path.isfile(copy) else path, to, flags=MS_BIND | MS_REC)
     if ro:  # Adds read-only; keeps all pre-existing restrictions.
         attr = (C.c_uint64 * 4)(MOUNT_ATTR_RDONLY, 0, 0, 0)
         call(libc.syscall, C.c_long(MOUNT_SETATTR), AT_FDCWD, to, AT_RECURSIVE, C.byref(attr), C.c_size_t(C.sizeof(attr)))

@@ -112,6 +112,16 @@ def cost_in_huge_session(added, counted, cost, entries):
     return sum(share(cause) * cost.get(cause, 0) for cause in added) * max(1, HUGE_ENTRIES / entries)
 
 
+def passes_of(target, sources, cause, methods, when):
+    """One place that goes through the history, in words."""
+    method, n = max(methods.items(), key=lambda m: m[1])
+    work = f'{method} {HISTORY[method]}, {plural(n, "time")} {when}'
+    if cause.startswith('gate:'):
+        event = cause.removeprefix('gate:')
+        return f'{", ".join(target.listeners(event)[:4]) or "It"} listens for {event}: {work}'
+    return f'{sources.short(cause)}: {work}'
+
+
 def reads_file(added):
     return any('readSession' in methods for methods in added.values())
 

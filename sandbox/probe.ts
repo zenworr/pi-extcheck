@@ -37,7 +37,16 @@ function createLog() {
   };
 }
 
+/** For --watch: Pi has started, and the compiler is loaded. The extension comes next. */
+async function waitAtGate() {
+  const sample = `${process.env.TMPDIR}/sample.ts`;
+  fs.writeFileSync(sample, `export default ${Date.now()} as number;`); // Not in any cache
+  await import(sample);
+  fs.readSync(fs.openSync(spec.gate, "r"), Buffer.alloc(1));
+}
+
 async function start() {
+  if (spec.gate) await waitAtGate();
   const socket = net.connect(spec.socket), log = createLog();
   const send = (message: object) => { socket.write(JSON.stringify(message) + "\n"); };
   const counters = createCounters({ session: spec.session, inside });

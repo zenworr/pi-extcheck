@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import cache, cached_property
 from pathlib import Path
 
-from .findings import (HISTORY, NOTICEABLE_MS, Sources, Stop, about, added_passes, cost_in_huge_session, history, new_errors, plural,
+from .findings import (HISTORY, NOTICEABLE_MS, Sources, Stop, about, added_passes, cost_in_huge_session, history, new_errors, passes_of, plural,
                        reads_file, stop_if, trouble)
 from .sandbox import COMPILED
 from .sessions import small_entries
@@ -81,8 +81,8 @@ class Comparison:
     def fair_ratio(self, phase):
         """How much more work is no regression, because chance decides how much there is to do."""
         old, new = ([sum(row[what] for row in self.rows(run, phase)) for what in ('frames', 'requests')] for run in (self.old, self.new))
-        # The same animation can draw one frame more. Far more frames are a change of their own.
-        ratio = max(1, new[0] / old[0]) if old[0] and new[0] <= 1.5 * old[0] else 1
+        # The same animation can draw two frames more on a busy machine. Far more frames are a change of their own.
+        ratio = max(1, new[0] / old[0]) if old[0] and new[0] <= max(1.5 * old[0], old[0] + 2) else 1
         if self.subagents and phase in self.late:  # Finished subagents wake the agent more or less often.
             ratio = max(ratio, 1.1, 1.1 * min(2, max(1, new[1]) / max(1, old[1])))
         return ratio
@@ -116,13 +116,7 @@ def history_passes(c):
     places = []
     for cause in causes[:6]:
         phase, methods = next(iter(where[cause].items()))
-        method, n = max(methods.items(), key=lambda m: m[1])
-        work = f'{method} {HISTORY[method]}, {plural(n, "time")} {WHEN[phase][1]}'
-        if cause.startswith('gate:'):
-            event = cause.removeprefix('gate:')
-            places.append(f'{", ".join(c.target.listeners(event)[:4]) or "It"} listens for {event}: {work}')
-        else:
-            places.append(f'{c.sources.short(cause)}: {work}')
+        places.append(passes_of(c.target, c.sources, cause, methods, WHEN[phase][1]))
     if len(causes) > 6:
         places.append(f'And {len(causes) - 6} more places')
     advice = [ADVICE[cause] for cause in causes if cause in ADVICE]
@@ -328,7 +322,7 @@ def start_times(sandbox, target, against):
         list(pool.map(lambda side: launch(side, prime=True), ('old', 'new') if against else ('new',)))
         while len(times) < 3:
             times.append(tuple(pool.map(launch, ('old', 'new'))))
-            if abs(times[0][1] - times[0][0]) < 30:  # Far from the limit below.
+            if len(times) == 2 and all(abs(new - old) < 30 for old, new in times):  # Far from the limit below.
                 return []
     extra = sorted(new - old for old, new in times)
     if extra[0] > 50:

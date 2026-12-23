@@ -1,5 +1,5 @@
 """Synthetic saved sessions. Nothing in them comes from a real one."""
-import json, os, shutil, stat, subprocess
+import functools, json, os, shutil, stat, subprocess
 from pathlib import Path
 
 from .target import CheckFailed
@@ -23,9 +23,8 @@ def realistic_session(file, size, pi):
     return json.loads(done.stdout)
 
 
-def small_entries(file, count):
-    """Many small entries behind a compaction: long history, tiny context."""
-    file.parent.mkdir(parents=True, exist_ok=True)
+@functools.cache
+def small_body(count):
     model = dict(api='faux', provider='faux', model='bench',
                  usage=dict(input=1, output=1, cacheRead=0, cacheWrite=0, totalTokens=2,
                             cost=dict(input=0, output=0, cacheRead=0, cacheWrite=0, total=0)))
@@ -40,14 +39,21 @@ def small_entries(file, count):
         return dict(role='user', content=text, timestamp=1)
 
     clock = '2026-01-01T00:00:00.000Z'
-    with open(file, 'w') as f:
-        def write(**entry):
-            f.write(json.dumps({'timestamp': clock, **entry}) + '\n')
-        write(type='session', version=3, id='00000000-0000-4000-8000-000000000000', cwd=str(file.parent))
-        for i in range(count):
-            write(id=f'e{i}', parentId=f'e{i - 1}' if i else None, type='message', message=message(i))
-        write(id=f'e{count}', parentId=f'e{count - 1}', type='compaction', firstKeptEntryId=f'e{count - 10}', tokensBefore=90000,
-              summary='Checked earlier samples.')
+    lines = []
+    def write(**entry):
+        lines.append(json.dumps({'timestamp': clock, **entry}) + '\n')
+    for i in range(count):
+        write(id=f'e{i}', parentId=f'e{i - 1}' if i else None, type='message', message=message(i))
+    write(id=f'e{count}', parentId=f'e{count - 1}', type='compaction', firstKeptEntryId=f'e{count - 10}', tokensBefore=90000,
+          summary='Checked earlier samples.')
+    return ''.join(lines)
+
+
+def small_entries(file, count):
+    """Many small entries behind a compaction: long history, tiny context."""
+    file.parent.mkdir(parents=True, exist_ok=True)
+    head = dict(timestamp='2026-01-01T00:00:00.000Z', type='session', version=3, id='00000000-0000-4000-8000-000000000000', cwd=str(file.parent))
+    file.write_text(json.dumps(head) + '\n' + small_body(count))
 
 
 def rewind(file, length):

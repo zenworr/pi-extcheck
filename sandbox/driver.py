@@ -264,9 +264,12 @@ def check(t, spec, result):
         result['inventory'] = row.pop('inventory')
 
     def type_words():
-        for c in b'typing twelve':
-            t.write(bytes([c]))
-            t.rest(.003)
+        for key in 'typing twelve':  # One at a time. Otherwise a busy machine draws several at once, and the work isn't comparable.
+            t.buffer.clear()
+            t.write(key.encode())
+            end = now() + .1  # An extension may hide what is typed.
+            while key not in t.text() and now() < end:
+                t.pump()
         t.write(CLEAR_INPUT)
 
     def call():
@@ -320,6 +323,20 @@ def bench(t, spec, result):
     t.quit()
     used = resource.getrusage(resource.RUSAGE_CHILDREN)
     metrics['cpu'] = (used.ru_utime + used.ru_stime) * 1000
+
+
+def preview(t, spec, result):
+    """Two replies, as soon as the host opens the gate."""
+    while not t.link:
+        t.pump(1)
+    t.ready()
+    for name, text in ('startup', None), ('first reply', 'test first reply'), ('reply', 'test reply'):
+        result['reached'] = name
+        if text:
+            t.prompt(text)
+            t.ask('calm', 'calm', patience=200)
+        result['phases'][name] = row = t.ask('phase', 'phase')
+        result['inventory'] = row.pop('inventory')
 
 
 def launch(t, spec, result):
@@ -488,7 +505,7 @@ def generate_session(spec):
         return f'the session script failed: {done.stderr[-600:]}'
 
 
-MODES = dict(check=check, bench=bench, launch=launch, describe=describe, scenario=scenario)
+MODES = dict(check=check, preview=preview, bench=bench, launch=launch, describe=describe, scenario=scenario)
 
 
 def main():

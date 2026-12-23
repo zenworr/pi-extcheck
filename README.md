@@ -3,12 +3,17 @@
 Finds out what a Pi extension costs before you live with it.
 
 ```sh
-pi-extcheck ./my-extension.ts                 # about 20 seconds
+pi-extcheck ./my-extension.ts                 # a few seconds
+pi-extcheck ./my-extension.ts --watch         # again after every save
 pi-extcheck ./my-package --against ./old      # compare with an earlier version
 pi-extcheck ./my-extension.ts --bench huge    # timing in a 4.1 GB session, a few minutes
 ```
 
 It starts the installed Pi in a real terminal with a scripted model and a synthetic session. It types, asks for replies, runs tools, streams, resizes, reloads three times and quits, then compares the result with plain Pi.
+
+## While you work
+
+`--watch` keeps a started Pi waiting just before it loads extensions. After a save, that Pi loads the new code and answers two prompts, so errors and extra passes over the history show up in well under a second. This is a first impression, not a verdict. The whole check runs at the same time and decides.
 
 ## Why it counts instead of timing
 
@@ -100,4 +105,4 @@ Linux with unprivileged user namespaces, Python 3.11 or newer and Pi 1.11. It co
 
 `pi-extcheck` reads the arguments. `host/` runs outside the sandbox: it plans the runs and judges the results. `sandbox/` runs inside: `driver.py` owns the terminal and the clock, and `probe.ts` is loaded into Pi. They exchange `spec.json` and `result.json`, described in [`host/sandbox.py`](host/sandbox.py). A new rule of the standard check is one function in [`host/check.py`](host/check.py).
 
-`test/logic.py` tests the rules with made-up results, in under a second. `test/run.py` runs the checker on 42 small extensions with a known result, on a few package layouts, and on scenarios that are broken in different ways. It takes about twenty minutes.
+`test/logic.py` tests the rules with made-up results, in under a second. `test/run.py` runs the checker on 40 small extensions with a known result, on a few package layouts, and on scenarios that are broken in different ways. It takes about half a minute with 24 threads and a few minutes with 8. `test/run.py NAME...` runs only some of them. Some findings depend on time, so a test that fails is repeated alone, and the output says so.
