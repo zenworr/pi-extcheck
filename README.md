@@ -41,6 +41,43 @@ The cost in a 4 GB session is an estimate from a 16,000-entry one. For four popu
 
 If the extension changes what the test does, for example by blocking Bash, the result is inconclusive rather than clean. Exit codes: 0 no problems, 1 problems, 2 inconclusive, 3 the check itself failed. `--json` prints everything.
 
+## Scenarios
+
+The standard check can't know how to open your viewer or start your 50 agents. A scenario does that. It lives in the extension's own repository, in `extcheck/NAME.ts` beside `package.json`, and runs after the standard check:
+
+```sh
+pi-extcheck ./my-list                              # standard check, then all scenarios
+pi-extcheck ./my-list --scenario scroll            # only this one
+pi-extcheck ./my-list --scenario scroll --prove    # and show that it notices breakage
+pi-extcheck ./my-list --against ./old              # the same scenario drives both versions
+```
+
+```ts
+import type { Scenario } from "pi-extcheck";
+
+export default {
+  grows: "the number of items in the open list",
+  sizes: [200, 20_000],
+  limits: { scroll: { growthMs: 5, why: "only one item is visible" } },
+  model: ({ turn }, t) => turn === 1 ? t.call("fill", { count: t.size }) : t.reply("Filled."),
+  async run(t) {
+    await t.prompt("Fill the list");
+    await t.press("\x1bl", { shows: /LIST 0 of \d+/ }); // Alt+L
+    await t.measure("scroll", 20, () => t.press("j", { shows: /LIST \d+ of/, fresh: true }));
+  },
+} satisfies Scenario;
+```
+
+`model` scripts every session, including subagents. `run` presses keys and measures. [`lib/types.d.ts`](lib/types.d.ts) describes everything. For editor support, map `pi-extcheck` to that file under `paths` in `tsconfig.json`. Nothing has to be installed.
+
+- **Two sizes show what gets slower.** Every round runs both. By default one action may take 16 ms longer at the large size, and nothing may block Pi for over 500 ms. With one size, set absolute limits. Limits need a reason.
+- **Keys and the clock are outside Pi**, so a frozen Pi can't stop the clock. Counting and timing are separate runs.
+- **What wasn't proven to happen isn't a pass.** A failed tool call, a missing screen, a failed `t.check` or a limit without a measurement makes the result inconclusive. A crash or hang is a problem.
+- **`--prove` breaks things on purpose.** It removes the extension, swallows the measured keys and slows down redraws. If the scenario doesn't notice, it measures something else. Run it when you write or change one.
+- **The general checks also apply**: passes over the history, errors, and redraws that go on afterwards. `accept` can excuse a known cost with a reason. It stays in the report, and `npm:` packages can't excuse themselves.
+
+Tips: grow the content through real tool calls. Let every sample do the same work, for example with a reply you continue yourself (`t.stream`, `t.delta`) instead of one that streams on its own. Mark heavy scenarios `slow`, so that they only run when named. Check that a scenario fails on the version before a fix you know.
+
 ## Benchmarks
 
 `--bench normal`, `big` (583 MB) or `huge` (4.1 GB, needs 8 GB of free memory) measures startup, typing, replies, tools, CPU time and memory. Every round also runs the comparison twice, to show how much identical runs differ. It reports a slowdown only if the rounds agree and the difference is larger than that noise. If the noise is too high to tell, it runs more rounds once and then says so.
@@ -49,7 +86,7 @@ If the extension changes what the test does, for example by blocking Bash, the r
 
 - **Commands and tools aren't run unless you name one with `--call`**, because they could delete or publish something. The report lists them, along with events that never happened. If the extension replaces Bash, its version does run.
 - **It doesn't judge whether the extension does its job.** It says nothing about correctness or security.
-- **It tests the extension alone.** It doesn't cover your other extensions, compaction, open viewers and dialogs, or a load of 1,000 agents.
+- **It tests the extension alone.** It doesn't cover your other extensions, compaction, or anything you have to open or start first, such as viewers and a load of 1,000 agents. Write a scenario for those.
 
 ## Safety
 
@@ -59,4 +96,4 @@ The extension runs without network access, in its own process and mount namespac
 
 Linux with unprivileged user namespaces, Python 3.11 or newer and Pi 1.11. It counts by patching Pi's internals. If one is missing after a Pi update, it stops with an error. It can't notice a new expensive path in Pi, so review `HISTORY` in `pi-extcheck` and `lib/probe.ts` for each new minor version.
 
-`test/run.py` runs it on 42 small extensions with a known result, and on a few package layouts. It takes about twelve minutes.
+`test/run.py` runs it on 42 small extensions with a known result, on a few package layouts, and on scenarios that are broken in different ways. It takes about twenty minutes.

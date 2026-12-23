@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Checks what a Pi extension costs, on demand, in the real Pi terminal and without network access."""
-import argparse, concurrent.futures, json, os, re, shutil, signal, statistics, subprocess, sys, tempfile
+import argparse, concurrent.futures, json, os, re, shutil, signal, stat, statistics, subprocess, sys, tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -187,7 +187,7 @@ def deep_session(target, entries):
         add(entries, f'e{entries-1}', type='compaction', firstKeptEntryId=f'e{entries-10}', tokensBefore=90000, summary='Checked earlier samples.')
 
 
-def run(work, name, extensions, session, plain=False, heap=None, drop=None, tmp=None, call=None):
+def run(work, name, extensions, session, plain=False, heap=None, drop=None, tmp=None, call=None, scenario=None):
     """One Pi in its own sandbox. Returns the driver's result."""
     room = work / name
     box = room / 'box'
@@ -200,11 +200,13 @@ def run(work, name, extensions, session, plain=False, heap=None, drop=None, tmp=
     # Unix socket paths are limited to 108 bytes. /tmp is private to the sandbox.
     spec = dict(socket='/tmp/xc.sock', session=str(session), plain=plain, drop=drop, call=call, node=PI['node'], cli=PI['cli'],
                 nodeArgs=[f'--max-old-space-size={heap}'] if heap else [], probe=str(LIB / 'probe.ts'),
-                exit=str(box / 'exit.json'), extensions=[{k: e[k] for k in ('path', 'roots')} for e in extensions])
+                exit=str(box / 'exit.json'), extensions=[{k: e[k] for k in ('path', 'roots')} for e in extensions], **(scenario or {}))
     (box / 'spec.json').write_text(json.dumps(spec))
     binds = dict.fromkeys([*PI['binds'], str(LIB), *(b for e in extensions for b in e['binds'])])
-    writable = [str(session.parent), *([str(tmp)] if tmp else [])]
-    limit = 900 if heap else 400 if call else 240
+    if scenario:
+        binds.update(dict.fromkeys(b for b in scenario_binds(scenario) if not any(Path(b).is_relative_to(k) for k in list(binds))))
+    writable = [str(session.parent.parent if scenario else session.parent), *([str(tmp)] if tmp else [])]
+    limit = scenario.get('timeout', 120) + 400 if scenario else 900 if heap else 400 if call else 240
     command = ['unshare', '--user', '--map-root-user', '--mount', '--net', '--pid', '--ipc', '--uts', '--fork', '--kill-child',
                'bash', str(LIB / 'sandbox.sh'), str(room), *binds, '--rw', *writable, '--', sys.executable if sys.executable.startswith('/usr/') else '/usr/bin/python3',
                '-I', str(LIB / 'driver.py')]
@@ -214,7 +216,7 @@ def run(work, name, extensions, session, plain=False, heap=None, drop=None, tmp=
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, signal.SIGKILL)
         proc.communicate()
-        return dict(phases={}, failed=f'no result after {limit} seconds')
+        return dict(phases={}, problems=[], failed=f'no result after {limit} seconds')
     except BaseException:
         os.killpg(proc.pid, signal.SIGKILL)
         raise
@@ -224,12 +226,29 @@ def run(work, name, extensions, session, plain=False, heap=None, drop=None, tmp=
         die(f'the sandbox did not start: {output[-800:]}')
     if missing := re.search(r"Cannot find (?:module|package) .{0,200}", result.get('failed', '').replace('\n', ' ')):
         die(f'the extension needs a file the check could not provide. {missing[0]}')
-    loaded = (result['phases'].get('inventory') or next((p['inventory'] for p in reversed(list(result['phases'].values()))
+    loaded = (result['phases'].get('inventory') or next((p.get('inventory') for p in reversed(list(result['phases'].values()))
               if isinstance(p, dict)), None) or {}).get('loaded')
     for e in extensions:
-        if 'failed' not in result and not any(Path(l).resolve().is_relative_to(e['path']) for l in loaded or []):
+        if 'failed' not in result and not (scenario and result['problems']) and not any(Path(l).resolve().is_relative_to(e['path']) for l in loaded or []):
             die(f"{e['path']} did not load")
     return result
+
+
+def rewind(file, length):
+    """Forgets what the last run appended. The extension could write here, so it could have left a link to another file."""
+    if file.parent.is_symlink():
+        die('the extension replaced the session directory')
+    try:
+        fd = os.open(file, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        die(f'the extension replaced the session file: {error.strerror}')
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size < length:
+            die('the extension replaced or shortened the session file')
+        os.ftruncate(fd, length)
+    finally:
+        os.close(fd)
 
 
 class Report:
@@ -578,7 +597,7 @@ def bench(args, work, target, against, report):
     def one(name):
         nonlocal counter
         counter += 1
-        os.truncate(file, length)  # Forget what the previous run appended.
+        rewind(file, length)
         result = run(work, f'b{counter}', variants[name], file, plain=True, heap=heap, tmp=work / 'cache')
         shutil.rmtree(work / f'b{counter}', ignore_errors=True)
         if 'failed' in result:
@@ -639,14 +658,353 @@ def bench(args, work, target, against, report):
     return dict(entries=fixture['entries'], bytes=length, pairs=len(rows['before']), metrics=result), rows
 
 
+def scenario_binds(spec):
+    """The scenario's directory, and the node_modules it can import from."""
+    place = Path(spec['scenarioDir'])
+    return [str(place), *(str(p / 'node_modules') for p in place.parents if p != HOME and not HOME.is_relative_to(p) and (p / 'node_modules').is_dir())]
+
+
+def scenarios(target, given):
+    """The scenarios an extension brings: extcheck/NAME.ts beside its package.json."""
+    if given:
+        place = Path(given).expanduser().resolve()
+        if not place.is_dir():
+            die(f'{place} is not a directory')
+        if HOME.is_relative_to(place) or (place / 'auth.json').exists():
+            die(f'{place} would show the sandbox too much. Put the scenarios in their own directory.')
+    else:
+        place = next((Path(r) / 'extcheck' for r in target['roots'] if (Path(r) / 'extcheck').is_dir() and not (Path(r) / 'extcheck').is_symlink()), None)
+    # The sandbox shows the whole directory, so a link must not decide which one.
+    return {p.stem: p for p in sorted(place.glob('*.ts')) if not p.name.endswith('.d.ts') and not p.is_symlink()} if place else {}
+
+
+def steady(pairs, budget):
+    """Whether differences stay over (True) or within (False) a budget. None: too noisy to say."""
+    middle = statistics.median(pairs)
+    noise = statistics.median(abs(a - b) for a, b in zip(pairs, pairs[1:])) if len(pairs) > 1 else 0
+    most = -(-5 * len(pairs) // 6)
+    if sum(p > budget for p in pairs) >= most and middle - noise > budget:
+        return True
+    if sum(p <= budget for p in pairs) >= most and middle + noise <= budget:
+        return False
+    return None
+
+
+class Play:
+    """Runs one scenario: once per size to count work, then in rounds to measure time."""
+
+    def __init__(self, args, work, target, against, report, name, file, trusted=True):
+        self.args, self.target, self.against, self.report, self.name = args, target, against, report, name
+        self.work = work / f'scenario-{name}'
+        self.work.mkdir()
+        self.spec = dict(scenario=str(file), scenarioDir=str(file.parent))
+        self.runs = 0
+        self.about = about = self.describe(200)
+        if about is None:
+            return
+        self.sizes, self.limits = about['sizes'], about.get('limits') or {}
+        self.accepted = about.get('accept') or [] if trusted else []
+        self.used = set()
+        wrong = []
+        if not (len(self.sizes) == 1 or len(self.sizes) == 2 and self.sizes[0] < self.sizes[1]):
+            wrong.append('sizes needs one number, or a small and a large one')
+        for name, limit in self.limits.items():
+            if not isinstance(limit, dict) or not limit.get('why'):
+                wrong.append(f'The limit for {name} needs a reason (why)')
+            elif strange := set(limit) - {'why', 'growthMs', 'ms', 'worstMs', 'max'}:
+                wrong.append(f'The limit for {name} has an unknown {min(strange)}')
+            elif 'growthMs' in limit and len(self.sizes) == 1:
+                wrong.append(f'The limit for {name} has growthMs, which needs two sizes')
+        if any(not a.get('why') or not a.get('finding') for a in self.accepted):
+            wrong.append('accept needs a finding and a reason (why)')
+        if wrong:
+            self.say('unclear', 'The scenario is not valid', *wrong)
+            self.about = None
+            return
+        pi = about.get('pi') or {}
+        self.heap = pi.get('heapMiB')
+        session = about.get('session', SHORT)
+        if session in ('big', 'huge'):
+            self.heap = self.heap or (8192 if session == 'huge' else None)
+        self.spec.update(settings=pi.get('settings') or {}, builtin=pi.get('extensions') or [], timeout=about.get('timeout', 120))
+        if self.heap:
+            available = int(re.search(r'MemAvailable:\s+(\d+)', Path('/proc/meminfo').read_text())[1]) / 2**20
+            free, need = shutil.disk_usage(work).free / 2**30, self.heap / 1024 + 1
+            if min(available, free) < need and (args.scenario or not about.get('slow')):
+                self.say('unclear', f'Needs {need:.0f} GiB of free memory and disk', f'This machine has {available:.1f} and {free:.1f}. Set TMPDIR to use another disk.')
+                self.about = None
+                return
+        if about.get('slow') and not args.scenario:
+            return
+        self.files = []
+        for i, size in enumerate(self.sizes):
+            target_file = self.work / f'session-{i}' / 'project' / 'session.jsonl'
+            target_file.parent.mkdir(parents=True)
+            if isinstance(session, int):
+                deep_session(target_file, session)
+            elif session in ('big', 'huge'):
+                session_file(target_file, SIZES[session])
+            else:
+                maker = (file.parent / session).resolve()
+                if not maker.is_file() or not maker.is_relative_to(file.parent):
+                    die(f'{session} is not a file beside {file.name}')
+                if self.describe(None, target_file, makeSession=str(maker), size=size) is None:
+                    self.about = None
+                    return
+            length = target_file.stat().st_size
+            self.files.append((target_file, length))
+            self.entries = HUGE if length > 50_000_000 else max(1, target_file.read_bytes().count(b'\n'))
+
+    def say(self, level, title, *details):
+        excuse = next((a for a in self.accepted if a['finding'] in title), None) if level == 'warn' and self.about else None
+        if excuse:
+            self.used.add(excuse['finding'])
+            level, details = 'note', (*details, f"Accepted by the scenario: {excuse['why']}")
+        self.report.add(level, f'{self.name}: {title}', *details)
+
+    def describe(self, entries, file=None, **more):
+        if not file:
+            file = self.work / 'describe' / 'project' / 'session.jsonl'
+            file.parent.mkdir(parents=True)
+            deep_session(file, entries)
+        self.runs += 1
+        result = run(self.work, f'd{self.runs}', [], file, plain='describe', tmp=self.work / 'cache', scenario={**self.spec, 'sizeIndex': 0, **more})
+        if 'scenario' not in result['phases']:
+            self.say('unclear', 'The scenario did not load', result.get('failed') or '; '.join(result['problems']))
+            return None
+        return result['phases']['scenario']
+
+    def one(self, index, extensions, plain=True, **more):
+        file, length = self.files[index]
+        rewind(file, length)
+        cache = self.work / 'cache'  # Only compiled code stays.
+        for place, keep in ((file.parent, (file.name, 'node_modules', 'fixture.mjs')), (file.parent.parent, (file.parent.name,)), (cache, ('jiti', 'node-compile-cache'))):
+            for item in place.iterdir():
+                if item.name not in keep:
+                    shutil.rmtree(item) if item.is_dir() and not item.is_symlink() else item.unlink()
+        self.runs += 1
+        result = run(self.work, f'r{self.runs}', extensions, file, plain=plain, heap=self.heap, tmp=self.work / 'cache',
+                     scenario={**self.spec, 'sizeIndex': index, **more})
+        if not self.args.keep:
+            shutil.rmtree(self.work / f'r{self.runs}', ignore_errors=True)
+        return result
+
+    def usable(self, result, size, old=False):
+        """Whether a run did what the scenario says. Anything else is never a measurement."""
+        who = 'The old version' if old else 'Pi'
+        if any('out of memory' in p for p in result['problems']):
+            self.say('unclear', 'Not enough memory to measure this', *result['problems'][:1])
+        elif 'failed' in result:
+            self.say('unclear' if old else 'fail', f'{who} did not get through the scenario', f'Size {size:,}', result['failed'])
+        elif result['problems'] or not result.get('windows'):
+            self.say('unclear', f'{who} did not do what the scenario expects, so nothing was measured', f'Size {size:,}', *result['problems'][:5])
+        else:
+            return True
+        return False
+
+    def label(self, text):
+        for root in map(Path, self.target['roots'] + (self.against['roots'] if self.against else [])):
+            text = text.replace(f'{root}/', '').replace(f'{root.parent}/', '')
+        return text
+
+    def threw(self, result):
+        return [self.label(e) for e in result.get('errors', []) + result.get('exitErrors', [])]
+
+    def count(self):
+        """The general checks, applied to what happened during the measurements."""
+        sides = {'new': self.target, **({'old': self.against} if self.against else {})}
+        seen = {}
+        for side, ext in sides.items():
+            for i, size in enumerate(self.sizes):
+                seen[side, i] = result = self.one(i, [ext], plain=False)
+                if not self.usable(result, size, side == 'old'):
+                    return None
+        large, small = seen['new', len(self.sizes) - 1], seen['new', 0]
+        old = seen.get(('old', len(self.sizes) - 1))
+        label = self.label
+        place = lambda key: re.sub(r':\d+$', '', label(key))
+        for name, window in large['windows'].items():
+            if name not in small['windows'] or old and name not in old['windows']:
+                self.say('unclear', f'{name} was not measured in every run')
+                continue
+            ops, few = window['work']['ops'], small['windows'][name]['work']['ops']
+            per = lambda w: max(1, len(w['samples'])) if w['kind'] != 'typing' else 1
+            before = {}
+            for key, n in (old['windows'][name]['work']['ops'] if old else {}).items():
+                before[place(key)] = before.get(place(key), 0) + n / per(old['windows'][name])
+            passes, reads = {}, []
+            for key, n in ops.items():
+                method, cause = key.split(' <- ', 1)
+                if cause == 'pi' or n / per(window) <= 1.1 * before.get(place(key), 0):
+                    continue
+                if method in HISTORY:
+                    passes.setdefault(cause, {})[method] = n
+                elif method == 'getEntry' and len(self.sizes) == 2 and n / per(window) > 1000 and n > 3 * few.get(key, 0):
+                    reads.append(f'{few.get(key, 0):,} lookups at size {self.sizes[0]:,}, {n:,} at {self.sizes[-1]:,}, from {label(cause)}')
+            # Accept one place at a time, so that a new one is still a finding.
+            for excuse in self.accepted:
+                if known := [c for c in passes if excuse['finding'] in label(c)]:
+                    self.used.add(excuse['finding'])
+                    self.report.add('note', f'{self.name}: Accepted history passes during "{name}"', *(f"{label(c)}: {', '.join(f'{m} {plural(n, "time")}' for m, n in passes.pop(c).items())}" for c in known), excuse['why'])
+            if passes:
+                cost = sum(window['work']['cost'].get(c, 0) for c in passes) / per(window) * max(1, HUGE / self.entries)
+                self.say('fail' if cost >= 100 else 'warn', f'Goes through the whole session history during "{name}"',
+                         f'In a 4 GB session roughly {float(f"{cost:.1g}"):,.0f} ms ' + ('for each action' if window['kind'] != 'typing' else 'in total'),
+                         *(f'{label(c)}: {", ".join(f"{m} {plural(n, "time")}" for m, n in ms.items())}' for c, ms in list(passes.items())[:5]))
+            if reads:
+                self.say('fail', f'Reads more entries as it grows during "{name}"', *reads[:5])
+        self.known = set(self.threw(old)) if old else set()
+        for error in [e for e in dict.fromkeys(self.threw(large) + self.threw(small)) if e not in self.known][:5]:
+            self.known.add(error)
+            self.say('fail', 'Threw an error', error)
+        frames = min(r['after']['frames'] for r in (large, small))
+        if frames > 5 + (old['after']['frames'] if old else 0):
+            self.say('warn', 'Keeps redrawing the screen after the scenario', f'{frames} redraws in 1.5 seconds')
+        return seen
+
+    def rounds(self, n, slow=0):
+        """Small and large in alternating order, so that drift cancels out. Returns None if a run was unusable."""
+        table = {}
+        sides = {'new': self.target, **({'old': self.against} if self.against and not slow else {})}
+        for r in range(n):
+            jobs = [(s, i) for s in sides for i in range(len(self.sizes))]
+            for s, i in jobs if r % 2 == 0 else jobs[::-1]:
+                result = self.one(i, [sides[s]], slowFrame=slow if i == len(self.sizes) - 1 else 0)
+                if not self.usable(result, self.sizes[i], s == 'old'):
+                    return None
+                for error in [e for e in dict.fromkeys(self.threw(result)) if s == 'new' and e not in self.known][:5]:
+                    self.known.add(error)
+                    self.say('fail', 'Threw an error', error)
+                for name, w in result['windows'].items():
+                    value = max(statistics.median(times) for times in (w['samples'], w.get('scrolls')) if times)
+                    worst = max([w['work']['freeze'], *w.get('longest', [])])
+                    table.setdefault(name, {}).setdefault((s, i), []).append(dict(value=value, worst=worst, kind=w['kind']))
+        names = set(table)
+        for name in names:
+            if len(table[name]) != len(sides) * len(self.sizes) or any(len(v) != n for v in table[name].values()):
+                self.say('unclear', f'{name} was not measured in every run')
+                return None
+        return table
+
+    def verdicts(self, table):
+        """{measurement: [(level, title, detail)]}. Level None means within its limit."""
+        last, out = len(self.sizes) - 1, {}
+        for name, runs in table.items():
+            limit, found = self.limits.get(name, {}), []
+            def test(values, budget, title, detail):
+                over = steady(values, budget)
+                found.append(('fail' if over else 'unclear' if over is None else None, title if over is not None else f'"{name}" varied too much to judge', detail))
+            large = runs['new', last]
+            ms = [r['value'] for r in large]
+            number = large[0]['kind'] == 'value'
+            for key in ('growthMs', 'ms', 'worstMs') if number else ('max',):
+                if key in limit:
+                    found.append(('unclear', f'{key} says nothing about "{name}"', 'Numbers recorded with t.value only have max. Everything else has growthMs, ms and worstMs.'))
+            if number:
+                if 'max' in limit:
+                    test(ms, limit['max'], f'"{name}" is too high', f"{statistics.median(ms):,.0f}; the limit is {limit['max']:,g}{self.why(limit, 'max')}")
+            elif last:
+                growth = [b['value'] - a['value'] for a, b in zip(runs['new', 0], large)]
+                budget = limit.get('growthMs', 16)
+                test(growth, budget, f'"{name}" gets slower as it grows',
+                     f"{statistics.median(growth):+.1f} ms from size {self.sizes[0]:,} to {self.sizes[1]:,}; the limit is {budget:g} ms{self.why(limit, 'growthMs')}")
+            if 'ms' in limit and not number:
+                test(ms, limit['ms'], f'"{name}" is too slow', f"{statistics.median(ms):.1f} ms; the limit is {limit['ms']:g} ms{self.why(limit, 'ms')}")
+            worst, most = [r['worst'] for r in large], limit.get('worstMs', 500)
+            if not number:
+                test(worst, most, f'"{name}" blocks Pi', f"for up to {max(worst):.0f} ms; the limit is {most:g} ms{self.why(limit, 'worstMs')}")
+            if ('old', last) in runs:
+                before = statistics.median(r['value'] for r in runs['old', last])
+                change = [b['value'] - a['value'] for a, b in zip(runs['old', last], large)]
+                allowed = max(2, .2 * before)
+                detail = f'{before:,.1f} → {statistics.median(ms):,.1f}{"" if number else " ms"} at size {self.sizes[last]:,}'
+                worse = steady(change, allowed)
+                if worse:
+                    found.append(('fail', f'"{name}" is {"higher" if number else "slower"} than in the old version', detail))
+                elif worse is None and not (number and 'max' not in limit) and not steady([-c for c in change], allowed):
+                    found.append(('unclear', f'"{name}" varied too much to compare with the old version', detail))
+            out[name] = found
+        return out
+
+    @staticmethod
+    def why(limit, key):
+        return f" ({limit['why']})" if key in limit else ''
+
+    def play(self):
+        if not self.about:
+            return None
+        print(f'{self.name}: counting…', file=sys.stderr)
+        if not self.count():
+            return None
+        n = 1 if self.about.get('slow') else self.args.pairs
+        print(f'{self.name}: measuring…', file=sys.stderr)
+        table = self.rounds(n)
+        if table is None:
+            return None
+        for name in set(self.limits) - set(table):
+            self.say('unclear', f'There is a limit for "{name}", which was not measured')
+        judged = self.verdicts(table)
+        # A single round can be bad luck, and noise can hide the answer. More rounds settle most of it.
+        if any(level == 'unclear' or level and n < 3 for found in judged.values() for level, *_ in found):
+            more = self.rounds(2 if n < 3 else n)
+            if more is None:
+                return None
+            for name in table:
+                for key in table[name]:
+                    table[name][key] += more[name][key]
+            judged = self.verdicts(table)
+        for found in judged.values():
+            for level, title, detail in found:
+                if level:
+                    self.say(level, title, detail)
+        for a in self.accepted:
+            if a['finding'] not in self.used:
+                self.say('note', f"Nothing to accept any more: {a['finding']}")
+        result = {name: {f'{side} {self.sizes[i]}': dict(ms=statistics.median(r['value'] for r in rows), worst=max(r['worst'] for r in rows), kind=rows[0]['kind'])
+                         for (side, i), rows in runs.items()} for name, runs in table.items()}
+        if self.args.prove and not any(level for found in judged.values() for level, *_ in found):
+            self.prove(result)
+        return dict(grows=self.about['grows'], sizes=self.sizes, rounds=len(next(iter(next(iter(table.values())).values()))), measured=result)
+
+    def prove(self, result):
+        """Breaks what the scenario relies on. A scenario that doesn't notice measures something else."""
+        print(f'{self.name}: breaking it on purpose…', file=sys.stderr)
+        last, missed, noticed = len(self.sizes) - 1, [], []
+        def expect(what, ok):
+            (noticed if ok else missed).append(what)
+        broken = lambda r: 'failed' in r or bool(r['problems'])
+        expect('the extension is missing', broken(self.one(last, [])))
+        for name in [name for name, m in result.items() if next(iter(m.values()))['kind'] == 'key']:
+            # A later key that fails proves nothing about this measurement.
+            expect(f'the keys in "{name}" do nothing', 'noticed the missing keys' in self.one(last, [self.target], prove=name)['problems'])
+        drawn = [name for name, m in result.items() if next(iter(m.values()))['kind'] in ('key', 'typing')]
+        limits = [self.limits.get(name, {}) for name in drawn]
+        # Slow down redraws at the large size only, by a bit more than the limits allow.
+        budgets = [l.get('growthMs', 16) if last else l.get('ms') for l in limits]
+        testable = [(name, b) for name, b in zip(drawn, budgets) if b is not None]
+        if testable:
+            table = self.rounds(3, slow=1.5 * max(b for _, b in testable) + 5)
+            judged = self.verdicts(table) if table else {}
+            for name, _ in testable:
+                expect(f'redraws are slower in "{name}"', table is None or any(level == 'fail' for level, *_ in judged[name]))
+        if missed:
+            self.say('unclear', 'The scenario does not notice when it is broken', *(f'Not noticed: {m}' for m in missed))
+        if noticed:
+            self.say('note', 'The scenario notices when it is broken', 'Noticed: ' + '; '.join(noticed))
+
+
 def main():
     parser = argparse.ArgumentParser(prog='pi-extcheck', description=__doc__, epilog='Exit codes: 0 nothing found, 1 problems found, 2 inconclusive, 3 the check itself failed.')
     parser.add_argument('extension', help='extension file, package directory or npm:NAME')
     parser.add_argument('--call', metavar="'TOOL JSON'", help='also run this tool of the extension, in the sandbox. Subagents get a scripted model')
     parser.add_argument('--times', type=int, default=1, metavar='N', help='make N of these calls at once')
+    parser.add_argument('--scenario', metavar='NAME', action='append', help="run only this scenario from the extension's extcheck/ directory. Can be repeated")
+    parser.add_argument('--scenarios', metavar='DIR', help='take the scenarios from another directory')
+    parser.add_argument('--list', action='store_true', help='list the scenarios')
+    parser.add_argument('--prove', action='store_true', help='also break each scenario on purpose, to show that it notices')
     parser.add_argument('--against', metavar='OLD', help='compare with an older version instead of plain Pi')
     parser.add_argument('--bench', choices=SIZES, help='measure time instead of counting work: normal, big (583 MB) or huge (4.1 GB) session')
-    parser.add_argument('--pairs', type=int, default=6, help='benchmark rounds, doubled once if inconclusive (default 6)')
+    parser.add_argument('--pairs', type=int, default=6, help='rounds of --bench and scenarios, doubled once if inconclusive (default 6)')
     parser.add_argument('--pi', metavar='CLI', help="Pi's cli.js (default: the installed Pi)")
     parser.add_argument('--json', action='store_true', help='print everything as JSON')
     parser.add_argument('--keep', action='store_true', help='keep the work directory')
@@ -664,12 +1022,29 @@ def main():
             die(f'--call needs a tool name and JSON arguments: {error}')
     PI = locate(args.pi)
     target, against = extension(args.extension), extension(args.against) if args.against else None
+    found = scenarios(target, args.scenarios)
+    if args.list:
+        print('\n'.join(f'{name}  {file}' for name, file in found.items()) or 'No scenarios')
+        return
+    if unknown := [n for n in args.scenario or [] if n not in found]:
+        die(f"no scenario named {unknown[0]}. There is: {', '.join(found) or 'none'}")
+    if args.scenario and (args.bench or args.call):
+        parser.error('--scenario cannot be combined with --bench or --call')
     report = Report()
     if not PI['version'].startswith('1.11.'):
         report.add('note', f"Written for Pi 1.11; this is {PI['version']}", 'New expensive paths in Pi may be missing.')
     work = Path(tempfile.mkdtemp(prefix='pi-extcheck-', dir=os.environ.get('TMPDIR', '/var/tmp')))
     try:
-        extra, raw = (bench if args.bench else check)(args, work, target, against, report)
+        extra, raw = ({}, {}) if args.scenario else (bench if args.bench else check)(args, work, target, against, report)
+        played, skipped = {}, []
+        for name in args.scenario or ([] if args.bench or args.call else found):
+            # An author may accept a cost for their own users, not for someone who checks the package.
+            play = Play(args, work, target, against, report, name, found[name], trusted=not args.extension.startswith('npm:'))
+            if play.about and play.about.get('slow') and not args.scenario:
+                skipped.append(name)
+                continue
+            played[name] = play.play()
+        extra['scenarios'], extra['skipped'] = played, skipped
     finally:
         if args.keep:
             print(f'Kept {work}', file=sys.stderr)
@@ -686,7 +1061,8 @@ def main():
 def show(args, target, against, report, extra):
     colour = sys.stdout.isatty()
     marks = {'fail': ('✖', 31), 'warn': ('!', 33), 'unclear': ('?', 33), 'note': ('·', 36)}
-    print(f"{Path(target['path']).name} on Pi {PI['version']}, compared with {'plain Pi' if not against else against['path']}\n")
+    beside = against['path'] if against else None if args.scenario else 'plain Pi'
+    print(f"{Path(target['path']).name} on Pi {PI['version']}{f', compared with {beside}' if beside else ''}\n")
     for level, (mark, code) in marks.items():
         for item in (i for i in report.items if i['level'] == level):
             print((f'\x1b[{code}m{mark}\x1b[0m' if colour else mark) + ' ' + item['title'])
@@ -698,7 +1074,19 @@ def show(args, target, against, report, extra):
         print(f"\n{'':10}{'before':>12}{'extension':>12}{'noise':>10}   ({extra['pairs']} rounds, {extra['bytes'] / 1e6:,.1f} MB, {extra['entries']:,} entries)")
         for metric, v in extra['metrics'].items():
             print(f"{metric:10}{v['before']:12.1f}{v['extension']:12.1f}{v['noise']:10.1f} {UNIT.get(metric, 'ms'):4}{v['verdict']}")
-    if not args.bench:
+    for name, played in extra['scenarios'].items():
+        if not played:
+            print(f'\n{name}: not measured')
+            continue
+        print(f"\n{name}: {played['grows']} ({plural(played['rounds'], 'round')})")
+        columns = list(next(iter(played['measured'].values())))
+        head = lambda c: f"{int(c.split()[1]):,}" + (f' {c.split()[0]}' if against else '')
+        print(f"  {'typical ms (longest block)':30}" + ''.join(f'{head(c):>20}' for c in columns))
+        for what, sides in played['measured'].items():
+            print(f'  {what:30}' + ''.join(f"{sides[c]['ms']:12,.1f} {'' if sides[c]['kind'] == 'value' else '(%.0f)' % sides[c]['worst']:>7}" for c in columns))
+    if extra['skipped']:
+        print('\nSlow scenarios, run them with --scenario: ' + ', '.join(extra['skipped']))
+    if not args.bench and not args.scenario:
         print('\nTested: ' + ', '.join(extra['tested']))
         untested = [('commands', [f'/{c}' for c in extra['commands']]), ('tools', extra['tools']), ('events that never happened', extra['events'])]
         if any(names for _, names in untested):

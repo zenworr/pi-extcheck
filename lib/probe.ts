@@ -9,6 +9,7 @@ import net from "node:net";
 import timers from "node:timers";
 import { fauxAssistantMessage as reply, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import * as Pi from "@earendil-works/pi-coding-agent";
+import { load as loadScenario, player } from "./scenario.ts";
 
 const spec = JSON.parse(fs.readFileSync(process.env.XC_SPEC!, "utf8"));
 const roots: string[] = spec.extensions.flatMap((e: { roots: string[] }) => e.roots);
@@ -23,7 +24,7 @@ const SCENARIOS: Record<string, { requests: number; tools: number }> = {
   reply: { requests: 1, tools: 0 }, tools: { requests: 4, tools: 3 }, stream: { requests: 1, tools: 0 },
 };
 
-function start() {
+function start(scenario?: Awaited<ReturnType<typeof loadScenario>>) {
   const socket = net.connect(spec.socket);
   const send = (message: object) => socket.write(JSON.stringify(message) + "\n");
   const als = new AsyncLocalStorage<Active | string>();
@@ -31,9 +32,11 @@ function start() {
     broken: [] as string[], errors: [] as string[], network: {} as Counts, programs: {} as Counts, parts: {} as Counts, footprint: 0, active: 0, frames: 0, subagents: [] as string[], requests: 0, freeze: 0, answer: "" });
   let row = fresh(), previous: string[] | undefined, previousRest = "";
   let turn = { scenario: "reply", requests: 0, tools: 0, failed: "" };
+  const errors: string[] = []; // Of all phases
   const inventory = { loaded: [] as string[], events: [] as string[], commands: [] as string[], tools: [] as string[] };
   const seen = new Set<string>(), ran = new Set<string>();
-  const inside = (path = "") => roots.some(r => path === r || path.startsWith(r + "/"));
+  // A scenario usually lives in the package it tests. Its own work is not the extension's.
+  const inside = (path = "") => !(spec.scenario && path.startsWith(spec.scenarioDir + "/")) && roots.some(r => path === r || path.startsWith(r + "/"));
   const count = (table: Counts, key: string) => { table[key] = (table[key] ?? 0) + 1; };
 
   // Subagents in the same process load this file too. Only the session on the screen drives the test.
@@ -66,7 +69,7 @@ function start() {
   function wrap(target: any, method: string, options: { gate?: (args: any[]) => string; size?: (result: any) => number } = {}) {
     const original = target?.[method];
     if (typeof original !== "function") throw Error(`unsupported Pi version: ${method} is missing`);
-    target[method] = function (this: unknown, ...args: any[]) {
+    target[method] = function (this: any, ...args: any[]) {
       const gate = options.gate?.(args), charge = !depth && row, from = performance.now() - overhead;
       let result: any;
       depth++;
@@ -74,23 +77,20 @@ function start() {
       const ms = performance.now() - overhead - from;
       if (charge && ms > 0.01) { const cause = gate ?? who(); charge.cost[cause] = (charge.cost[cause] ?? 0) + ms; }
       // A short part of the history costs nothing worth reporting.
-      if ((options.size?.(result) ?? Infinity) >= 1_000) count(row.ops, `${method} <- ${gate ?? who()}`);
+      // Neither does a subagent's own short session.
+      const entries = (this.sessionManager ?? this).fileEntries?.length ?? Infinity;
+      if (Math.min(entries, options.size?.(result) ?? Infinity) >= 1_000) count(row.ops, `${method} <- ${gate ?? who()}`);
       return result;
     };
   }
 
   const live = new Set<any>(); // Timers created by extension code
   function instrument() {
-    const { SessionManager, AgentSession, ExtensionRunner } = Pi as any;
+    const { SessionManager, AgentSession } = Pi as any;
     for (const m of ["buildSessionProjection", "getTree", "getChildren", "getEntry"]) wrap(SessionManager.prototype, m);
     for (const m of ["getBranch", "getEntries"]) wrap(SessionManager.prototype, m, { size: r => r.length });
     wrap(AgentSession.prototype, "_buildBoundaryContext", { gate: args => `gate:${args[1]}` });
     wrap(AgentSession.prototype, "getContextUsage");
-    const report = ExtensionRunner.prototype.emitError;
-    ExtensionRunner.prototype.emitError = function (error: any) {
-      row.errors.push(`${error.extensionPath}: ${error.event}: ${error.error}`.slice(0, 500));
-      return report.call(this, error);
-    };
 
     const files = fs as any;
     // Opening the session is fine, and so is reading its end. Reading more than half of it counts.
@@ -191,6 +191,17 @@ function start() {
     const { bindCore, emit } = ExtensionRunner.prototype;
     if (!bindCore || !emit) throw Error("unsupported Pi version: ExtensionRunner changed");
     let runner: any;
+    const report = ExtensionRunner.prototype.emitError;
+    ExtensionRunner.prototype.emitError = function (error: any) {
+      row.errors.push(`${error.extensionPath}: ${error.event}: ${error.error}`.slice(0, 500));
+      return report.call(this, error);
+    };
+    const { emitMessageEnd } = ExtensionRunner.prototype;
+    ExtensionRunner.prototype.emitMessageEnd = async function (event: any) {
+      const result = await emitMessageEnd.call(this, event);
+      play?.handled(this.sessionManager.getSessionId(), event);
+      return result;
+    };
     ExtensionRunner.prototype.bindCore = function (...args: any[]) {
       if (!this.sessionManager) throw Error("unsupported Pi version: ExtensionRunner has no sessionManager");
       if ((main ??= this.sessionManager.getSessionId()) === this.sessionManager.getSessionId()) runner = this;
@@ -201,12 +212,14 @@ function start() {
     };
     ExtensionRunner.prototype.emit = async function (event: any) {
       const result = await emit.call(this, event);
+      play?.handled(this.sessionManager.getSessionId(), event);
       if (event.type !== "agent_settled" || this !== runner) return result;
       const own = (runner?.extensions ?? []).filter((e: any) => inside(e.resolvedPath) || inside(e.path));
       for (const e of own) for (const name of e.handlers.keys()) seen.add(name);
       inventory.events = [...seen].filter(name => !ran.has(name));
       inventory.commands = own.flatMap((e: any) => [...e.commands.keys()]);
       inventory.tools = own.flatMap((e: any) => [...e.tools.keys()]);
+      if (play) { play.settled(event.aborted); return result; }
       const expected = SCENARIOS[turn.scenario];
       const problem = event.aborted ? "the reply was cancelled"
         : turn.scenario === "call" ? turn.tools === spec.call.times ? "" : `${spec.call.name} did not work${turn.failed && `: ${turn.failed}`}`
@@ -261,9 +274,20 @@ function start() {
   // Subagents get their own script: one Bash command, then a reply that streams for about two seconds.
   const delegate = fauxProvider({ tokenSize: { min: 4, max: 4 }, tokensPerSecond: 100, models: [{ id: "bench", contextWindow: 1_000_000 }] });
   let lastRequest = 0;
+  const play = scenario && player(scenario, spec, {
+    inventory, errors, send, cut, isMain: id => id === main,
+    async respond(context: any, options: any, model: unknown) {
+      row.requests++;
+      const request = { messages: context.messages };
+      const payload = await options?.onPayload?.(request, model) ?? request;
+      if (!spec.plain && options?.sessionId === main) inspect(payload);
+      await options?.onResponse?.({ status: 200, headers: {} }, model);
+    },
+  });
   for (const m of ["stream", "streamSimple"]) {
     const original = provider[m];
     if (typeof original !== "function") throw Error(`unsupported Pi version: the scripted provider has no ${m}`);
+    if (play) { provider[m] = play.provide(m); continue; }
     provider[m] = function (model: unknown, context: any, options: any) {
       lastRequest = performance.now();
       if (options?.sessionId && options.sessionId !== main) {
@@ -295,22 +319,39 @@ function start() {
     return messages.map(say);
   }
 
+  let quit = () => {};
   const every = setInterval;
   observe();
   if (!spec.plain) instrument();
   process.on("unhandledRejection", reason => { row.errors.push(`unhandled rejection: ${String((reason as any)?.stack ?? reason).slice(0, 400)}`); });
-  process.on("exit", () => { writeFile(spec.exit, JSON.stringify(row.errors)); });
+  process.on("exit", () => { play?.exit(); writeFile(spec.exit, JSON.stringify({ errors: row.errors, problems: play?.problems ?? [] })); });
   // The longest time in which nothing else could run. monitorEventLoopDelay misses some.
   let freeze = 0, tick = performance.now(), spent = 0;
   const beat = () => { const now = performance.now(); freeze = Math.max(freeze, now - tick - 5 - (overhead - spent)); tick = now; spent = overhead; };
-  if (!spec.plain) every(beat, 5).unref();
+  if (!spec.plain || play) every(beat, 5).unref();
   let input = "", load = performance.eventLoopUtilization(), charged = 0;
+  // Ends the current phase and returns what was counted in it.
+  function cut() {
+    const done = row;
+    errors.push(...done.errors);
+    done.active = performance.eventLoopUtilization(load).active - (overhead - charged);
+    beat();
+    done.freeze = freeze;
+    freeze = 0;
+    row = fresh();
+    load = performance.eventLoopUtilization();
+    charged = overhead;
+    return done;
+  }
   socket.on("data", async data => {
     input += data;
     const lines = input.split("\n");
     input = lines.pop()!;
     for (const line of lines) {
-      const { scenario, sample, quiet } = JSON.parse(line);
+      const { scenario, sample, quiet, run, shutdown, done: answer } = JSON.parse(line);
+      if (run) { void play!.run(); continue; }
+      if (shutdown) { quit(); continue; }
+      if (answer) { play!.answered(answer); continue; }
       if (quiet) { // A subagent's reply takes two seconds.
         for (const end = performance.now() + 120_000; performance.now() < end && performance.now() - lastRequest < 4_000;)
           await new Promise(resolve => setTimeout(resolve, 100));
@@ -322,12 +363,7 @@ function start() {
         send({ event: "ready" });
         continue;
       }
-      const done = row;
-      done.active = performance.eventLoopUtilization(load).active - (overhead - charged);
-      beat();
-      done.freeze = freeze;
-      freeze = 0;
-      row = fresh();
+      const done = cut();
       const held = sample ? await alive() : undefined;
       send({ event: "phase", ...done, alive: held, inventory, peakMiB: process.resourceUsage().maxRSS / 1024 });
       load = performance.eventLoopUtilization();
@@ -337,7 +373,7 @@ function start() {
   socket.unref();
   return {
     faux, script, send,
-    reloaded() { previous = undefined; },
+    reloaded(ctx: any) { previous = undefined; quit = () => ctx.shutdown(); },
     isMain(ctx: any) { return ctx.sessionManager.getSessionId() === main; },
     // Pi can ask for the same frame twice.
     frame() { if (!drawn) { row.frames++; drawn = true; setImmediate(() => { drawn = false; }); } },
@@ -351,15 +387,21 @@ function start() {
 }
 
 const KEY = Symbol.for("pi-extcheck");
-export default function probe(pi: any) {
-  const state = ((globalThis as any)[KEY] ??= start()) as ReturnType<typeof start>;
+const block = (ms: number) => { for (const end = performance.now() + ms; performance.now() < end;); };
+export default async function probe(pi: any) {
+  const scenario = spec.scenario && !(globalThis as any)[KEY] ? await loadScenario(spec.scenario) : undefined;
+  const state = ((globalThis as any)[KEY] ??= start(scenario)) as ReturnType<typeof start>;
+  if (scenario && spec.plain === "describe") {
+    const { model, run, files, ...rest } = scenario;
+    state.send({ event: "described", ...rest });
+  }
   pi.registerProvider(state.faux.provider);
-  pi.on("before_agent_start", (_event: any, ctx: any) => { if (state.isMain(ctx)) state.faux.setResponses(state.script()); });
+  pi.on("before_agent_start", (_event: any, ctx: any) => { if (state.isMain(ctx) && !spec.scenario) state.faux.setResponses(state.script()); });
   pi.on("tool_execution_end", (event: any, ctx: any) => { if (state.isMain(ctx)) state.tool(event); });
   pi.on("session_start", (event: any, ctx: any) => {
     if (!state.isMain(ctx)) return;
-    state.reloaded();
-    ctx.ui.setWidget("extcheck", (tui: any) => ({ render: () => { state.frame(); return [`XC-READY:${tui.terminal.columns}`]; }, invalidate() {} }));
+    state.reloaded(ctx);
+    ctx.ui.setWidget("extcheck", (tui: any) => ({ render: () => { state.frame(); if (spec.slowFrame) block(spec.slowFrame); return [`XC-READY:${tui.terminal.columns}`]; }, invalidate() {} }));
     state.send({ event: "start", reason: event.reason });
   });
 }

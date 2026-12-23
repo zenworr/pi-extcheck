@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Runs the checker on extensions with one known problem each. The clean ones must stay clean."""
-import concurrent.futures, json, subprocess, sys, tempfile
+import concurrent.futures, json, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -164,7 +164,56 @@ def compare(d):
     return ''
 
 
-PACKAGES = {f.__name__: f for f in (tool, lookups, compare, spaces, dependencies, absent, against, bench)}
+def played(d, mode='good', change=lambda text: text):
+    """A copy of the example whose list misbehaves in one way, or whose scenario is changed."""
+    place = d / f'{mode}-{len(list(d.iterdir()))}'
+    shutil.copytree(HERE / 'scenarios/list', place)
+    for file, edit in ((place / 'index.ts', lambda t: t.replace('= "good"', f'= "{mode}"')), (place / 'extcheck/scroll.ts', change)):
+        file.write_text(edit(file.read_text()))
+    return place
+
+
+def scenario(d):
+    """Scenarios find what the standard check can't see."""
+    go = lambda place, *more: call(place, '--scenario', 'scroll', '--pairs', '3', *more)
+    good = played(d)
+    return (expect(go(good, '--prove'), 0, 'do nothing; redraws are slower')
+            or expect(go(played(d, 'slow')), 1, 'gets slower as it grows')
+            or expect(go(played(d, 'slow'), '--against', good), 1, 'slower than in the old version')
+            or expect(go(played(d, 'history')), 0, 'Goes through the whole session history')
+            or expect(go(played(d, 'crash')), 1, 'exited with code 7')
+            or expect(go(played(d, 'freeze')), 1, 'stopped responding')
+            or expect(go(played(d, 'freeze-tool')), 1, 'stopped responding')
+            or expect(go(played(d, 'throws')), 1, 'broken on purpose')
+            or expect(go(played(d, 'link')), 3, 'replaced the session file'))
+
+
+def unproven(d):
+    """A scenario that didn't do its work is never a pass."""
+    def go(wanted, *edits, more=(), mode='good'):
+        def change(text):
+            for old, new in edits:
+                assert old in text, old
+                text = text.replace(old, new)
+            return text
+        return expect(call(played(d, mode, change), '--scenario', 'scroll', '--pairs', '3', *more), 2, wanted)
+    return (go('/NOTHING/ on the screen', ('/LIST 0 of \\d+/', '/NOTHING/'))
+            or go('missing_tool failed', ('"fill"', '"missing_tool"'))
+            or go('the model script failed: broken', ('t.reply("Filled.")', '(() => { throw Error("broken"); })()'))
+            or go('nothing was measured', ('await t.measure("scroll", 20, () =>', 'await (() =>'), ('fresh: true }));', 'fresh: true }))();'))
+            or go('check failed: two', ('  async run(t) {', '  async run(t) { t.check(1 > 2, "two");'))
+            or go('after exit', ('  async run(t) {', '  exit() { throw Error("left behind"); },\n  async run(t) {'))
+            or go('fill failed', ('  async run(t) {', '  async run(t) { await t.prompt("Block");'), mode='terminate')
+            or go('unknown growthMS', ('growthMs', 'growthMS'))
+            or go('a small and a large one', ('[200, 20_000]', '[20_000, 200]'))
+            or go('max says nothing', ('growthMs: 5', 'max: 5'))
+            or go("doesn't work in Python", ('/LIST 0 of \\d+/', '/[^]LIST/'))
+            or go('which was not measured', ('limits: {', 'limits: { other: { growthMs: 1, why: "x" },'))
+            or go('not valid', ('why: "only one item is visible"', 'why: ""'))
+            or go('does not notice', ('shows: /LIST \\d+ of/, fresh: true', 'shows: /LIST|/, fresh: false'), more=('--prove',)))
+
+
+PACKAGES = {f.__name__: f for f in (scenario, unproven, tool, lookups, compare, spaces, dependencies, absent, against, bench)}
 
 
 names = sys.argv[1:] or [*EXPECT, *PACKAGES]
