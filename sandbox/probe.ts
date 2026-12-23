@@ -7,8 +7,6 @@ import path from "node:path";
 import * as Pi from "@earendil-works/pi-coding-agent";
 import { type Counters, createCounters, unsupported } from "./counters.ts";
 import { createProvider, type Kind, type Script } from "./provider.ts";
-import { describeScenario, loadScenario, scenarioScript } from "./scenario.ts";
-import { standardScript } from "./standard.ts";
 
 const spec = JSON.parse(fs.readFileSync(process.env.XC_SPEC!, "utf8")); // Described in host/sandbox.py
 
@@ -66,9 +64,13 @@ async function start() {
     main: { get session() { return runtime.session; }, prompts } };
   let quit = () => {}, size = { columns: 0, rows: 0 };
 
-  const scenario = spec.scenario && await loadScenario(spec.scenario);
-  if (spec.mode === "describe") send({ event: "described", scenario: await describeScenario(scenario) });
-  const script = spec.mode === "scenario" ? scenarioScript(scenario, spec, host) : standardScript(host, spec.call);
+  // Only what this run needs, because loading takes time.
+  let script: Script;
+  if (spec.scenario) {
+    const { describeScenario, loadScenario, scenarioScript } = await import("./scenario.ts"), scenario = await loadScenario(spec.scenario);
+    if (spec.mode === "describe") send({ event: "described", scenario: await describeScenario(scenario) });
+    script = scenarioScript(scenario, spec, host);
+  } else script = (await import("./standard.ts")).standardScript(host, spec.call);
   const provider = createProvider(script, counters, kindOf);
 
   observe();

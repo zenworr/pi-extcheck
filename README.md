@@ -73,13 +73,35 @@ export default {
 } satisfies Scenario;
 ```
 
-`model` scripts every session, including subagents. `run` presses keys and measures. [`sandbox/types.d.ts`](sandbox/types.d.ts) describes everything. For editor support, map `pi-extcheck` to that file under `paths` in `tsconfig.json`. Nothing has to be installed.
+`model` plays the model for every session, including subagents. `run` is the user. [`sandbox/types.d.ts`](sandbox/types.d.ts) describes everything. For editor support, map `pi-extcheck` to that file under `paths` in `tsconfig.json`. Nothing has to be installed.
 
 - **Two sizes show what gets slower.** Every round runs both. By default one action may take 16 ms longer at the large size, and nothing may block Pi for over 500 ms. With one size, set absolute limits. Limits need a reason.
 - **Keys and the clock are outside Pi**, so a frozen Pi can't stop the clock. Counting and timing are separate runs.
-- **What wasn't proven to happen isn't a pass.** A failed tool call, a missing screen, a failed `t.check` or a limit without a measurement makes the result inconclusive. A crash or hang is a problem.
+- **What wasn't proven to happen isn't a pass.** A failed tool call, a reply that ends in an error, a missing screen, a failed `t.check`, a forgotten `await` or a limit without a measurement makes the result inconclusive. A crash or hang is a problem.
 - **`--prove` breaks things on purpose.** It removes the extension, swallows the measured keys and slows down redraws. If the scenario doesn't notice, it measures something else. Run it when you write or change one.
 - **The general checks also apply**: passes over the history, errors, and redraws that go on afterwards. `accept` can excuse a known cost with a reason. It stays in the report, and `npm:` packages can't excuse themselves.
+
+### What a scenario can do
+
+| | |
+|---|---|
+| **Model** | Text, thinking, tool calls whole or in pieces, errors to retry, token usage, several models, replies you hold open and continue. `kind` tells the main session, subagents and an extension's own questions apart |
+| **Prompts** | `t.prompt` takes prompts and commands, also `/new`, `/reload` and `/compact`, and waits until all they caused is over. Say `{ ends: "aborted" }` if a reply should be cancelled. `t.settle` waits for replies nobody typed a prompt for |
+| **Keyboard** | `t.press("ctrl+shift+x")` with Pi's key names, `t.write` for mouse input and pastes |
+| **Screen** | `t.sees`, `t.gone`, and `t.screen()` for positions and colours. `t.output` finds notifications, titles and bells. `t.resize` changes the window |
+| **Before Pi starts** | Files, settings, flags, environment, a session script, more extensions. `starting` answers dialogs that come before the first screen, such as project trust |
+| **Restarts** | `run: [first, second]` quits Pi in between and starts it again with the same files and session |
+| **Time** | `t.measure`, also for the first use with `{ warmup: 0 }`, `t.typing` while other work goes on, `t.value` for your own numbers. A scenario that measures nothing runs once and checks what happens |
+
+[`test/scenarios/flows`](test/scenarios/flows/extcheck) has an example of each.
+
+Some things need no function of their own:
+
+- **Programs** such as `git`, `gh` or `xclip`: put a script that starts with `#!` in `files` and its directory in `env: { PATH: "$PROJECT/bin" }`. The real `git` works too.
+- **Web services**: there is no network. Replace `fetch` in a small extension of your own, listed under `pi.extensions`, or serve a Unix socket.
+- **Events**: `t.event("turn_end")` waits for one without the cost of a listener. Call it before the action.
+
+Extensions from outside the package need `--with PATH` on the command line, so that a scenario can't decide what the sandbox shows.
 
 Tips: grow the content through real tool calls. Let every sample do the same work, for example with a reply you continue yourself (`t.stream`, `t.delta`) instead of one that streams on its own. Mark heavy scenarios `slow`, so that they only run when named. Check that a scenario fails on the version before a fix you know.
 
@@ -90,12 +112,16 @@ Tips: grow the content through real tool calls. Let every sample do the same wor
 ## What a clean result doesn't mean
 
 - **Commands and tools aren't run unless you name one with `--call`**, because they could delete or publish something. The report lists them, along with events that never happened. If the extension replaces Bash, its version does run.
-- **It doesn't judge whether the extension does its job.** It says nothing about correctness or security.
+- **The standard check doesn't judge whether the extension does its job**, only what it costs. A scenario can check that. Neither says anything about security.
 - **It tests the extension alone.** It doesn't cover your other extensions, compaction, or anything you have to open or start first, such as viewers and a load of 1,000 agents. Write a scenario for those.
 
 ## Safety
 
 The extension runs without network access, in its own process and mount namespaces. It sees the system, Node, Pi, its own files and the `node_modules` directories it can import from, all read-only, plus a temporary directory. Your home directory, credentials and sessions aren't there. This guards against accidents and snooping. It isn't a security boundary for code you believe is hostile.
+
+## What it doesn't cover
+
+Skills, MCP servers and Pi without its terminal, including subagents that run as separate `pi -p` processes. Real logins, browsers and remote hosts. Time itself: something that happens once an hour needs a setting that makes it happen sooner.
 
 ## Requirements
 
@@ -103,6 +129,6 @@ Linux with unprivileged user namespaces, Python 3.11 or newer and Pi 1.11. It co
 
 ## Development
 
-`pi-extcheck` reads the arguments. `host/` runs outside the sandbox: it plans the runs and judges the results. `sandbox/` runs inside: `driver.py` owns the terminal and the clock, and `probe.ts` is loaded into Pi. They exchange `spec.json` and `result.json`, described in [`host/sandbox.py`](host/sandbox.py). A new rule of the standard check is one function in [`host/check.py`](host/check.py).
+`pi-extcheck` reads the arguments. `host/` runs outside the sandbox: it plans the runs and judges the results. `sandbox/` runs inside: `driver.py` owns the terminal and the clock, `stage.py` does what a scenario asks for, and `probe.ts` is loaded into Pi. They exchange `spec.json` and `result.json`, described in [`host/sandbox.py`](host/sandbox.py). A new rule of the standard check is one function in [`host/check.py`](host/check.py).
 
-`test/logic.py` tests the rules with made-up results, in under a second. `test/run.py` runs the checker on 40 small extensions with a known result, on a few package layouts, and on scenarios that are broken in different ways. It takes about half a minute with 24 threads and a few minutes with 8. `test/run.py NAME...` runs only some of them. Some findings depend on time, so a test that fails is repeated alone, and the output says so.
+`test/logic.py` tests the rules with made-up results, in under a second. `test/run.py` runs the checker on 40 small extensions with a known result, on a few package layouts, on scenarios that use every feature, and on scenarios that are broken in different ways. It takes about 40 seconds with 24 threads and a few minutes with 8. `test/run.py NAME...` runs only some of them. Some findings depend on time, so a test that fails is repeated alone, and the output says so.

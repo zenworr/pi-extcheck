@@ -283,7 +283,7 @@ def unproven(d, check):
     scroll('unknown growthMS', ('growthMs', 'growthMS'))
     scroll("doesn't work in Python", (r'/LIST 0 of \d+/', '/[^]LIST/'))
     scroll('which was not measured', ('limits: {', 'limits: { other: { growthMs: 1, why: "x" },'))
-    scroll('does not notice', (r'shows: /LIST \d+ of/, fresh: true', 'shows: /LIST|/, fresh: false'), more=['--prove'])
+    scroll('does not notice', (r'shows: /LIST \d+ of/, fresh: true', r'shows: /\d/, fresh: false'), mode='redraws', more=['--prove'])  # Any number will do
 
 
 @group
