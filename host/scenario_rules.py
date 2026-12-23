@@ -31,20 +31,19 @@ class Findings:
 
 def count_work(runner):
     """The rules of the standard check that also make sense here."""
-    # First, because its errors are known errors.
-    old = runner.play('old', runner.last, count=True) if 'old' in runner.versions else None
-    counted = runner.each_size(lambda i: runner.play('new', i, count=True))
-    small, large = counted[0], counted[-1]
-    for name, window in large['windows'].items():
+    old = runner.play_sizes('old', count=True) if 'old' in runner.versions else [None] * len(runner.sessions)
+    counted = runner.play_sizes('new', count=True)
+    for name, window in counted[-1]['windows'].items():
         if window['kind'] != 'value':
-            reference = old and old['windows'][name]
-            judge_history(runner, window, reference, name)
+            judge_history(runner, counted, old, name)
             if runner.last:
-                judge_reads(runner, name, window, small['windows'][name], reference)
-    judge_history(runner, large, old)
-    frames = min(run['after']['frames'] for run in counted)
-    if frames > 3 + (old['after']['frames'] if old else 0):
-        runner.findings.add('warn', 'Keeps redrawing the screen after the scenario', f'{frames} redraws in half a second')
+                judge_reads(runner, name, window, counted[0]['windows'][name], old[-1] and old[-1]['windows'][name])
+    judge_history(runner, counted, old)
+    frames = [(run['after']['frames'], ref['after']['frames'] if ref else 0) for run, ref in zip(counted, old)]
+    i, (now, before) = max(enumerate(frames), key=lambda item: item[1][0] - item[1][1])
+    if now > 3 + before:
+        runner.findings.add('warn', 'Keeps redrawing the screen after the scenario',
+                            f'{now} redraws in half a second at size {runner.scenario.sizes[i]:,}')
 
 
 def repetitions(window):
@@ -56,40 +55,46 @@ def total(rows):
     return dict(ops={method: merge(row['ops'].get(method, {}) for row in rows) for method in HISTORY}, cost=merge(row['cost'] for row in rows))
 
 
-def judge_history(runner, run, reference, name=None):
-    """During a measurement, count all passes per action. Outside it, judge each source separately."""
-    window = name is not None
-    where = f'during "{name}"' if window else 'in the rest of the scenario'
-    def counted_work(row):
-        return row['work'] if window else total(row['outside'])
-    work, old = counted_work(run), reference and counted_work(reference)
-    times = repetitions(run) if window else 1
-    ratio = 1.1 * times / repetitions(reference) if window and reference else 1.1
-    counted = history(work['ops'])
-    added = added_passes(counted, history(old['ops']) if old else {}, runner.sources, ratio)
-    entries = max(FEW_ENTRIES, runner.sessions[runner.last].entries)
-    places = {cause: passes_of(runner.versions['new'], runner.sources, cause, methods, 'in all') for cause, methods in added.items()}
-    accepted = {}
-    for cause, place in places.items():
-        if excuse := runner.findings.excuse(place):
-            accepted.setdefault(excuse['why'], []).append(place)
-            del added[cause]
+def history_work(run, name):
+    if name is None:
+        return total(run['outside']), 1
+    window = run['windows'][name]
+    return window['work'], repetitions(window)
+
+
+def judge_history(runner, runs, references, name=None):
+    """Compare like sizes. Report the worst cost per action, or per source outside measurements."""
+    where = f'during "{name}"' if name is not None else 'in the rest of the scenario'
+    worst, accepted = {}, {}
+    for i, (run, reference) in enumerate(zip(runs, references)):
+        work, times = history_work(run, name)
+        old, before = history_work(reference, name) if reference else (None, 1)
+        counted = history(work['ops'])
+        added = added_passes(counted, history(old['ops']) if old else {}, runner.sources, 1.1 * times / before)
+        entries = max(FEW_ENTRIES, runner.sessions[i].entries)
+        places = {cause: passes_of(runner.versions['new'], runner.sources, cause, methods, 'in all') for cause, methods in added.items()}
+        for cause, place in places.items():
+            if excuse := runner.findings.excuse(place):
+                accepted.setdefault(excuse['why'], {})[cause] = place
+                del added[cause]
+        if not added:
+            continue
+        groups = {None: added} if name is not None else {cause: {cause: methods} for cause, methods in added.items()}
+        for cause, group in groups.items():
+            count = times if cause is None else max(group[cause].values())
+            cost = float('inf') if reads_file(group) else cost_in_huge_session(group, counted, work['cost'], entries) / count
+            if cause not in worst or cost > worst[cause][0]:
+                worst[cause] = cost, runner.scenario.sizes[i], [places[c] for c in list(group)[:5]]
+
     for why, lines in accepted.items():
-        runner.findings.add('note', f'Accepted history passes {where}', *lines, why)
-
-    def report(group, count, each, repeated):
-        cost = cost_in_huge_session(group, counted, work['cost'], entries) / count
-        serious = repeated and (reads_file(group) or cost >= NOTICEABLE_MS)
+        runner.findings.add('note', f'Accepted history passes {where}', *lines.values(), why)
+    each = 'each time' if name is None else 'in total' if runner.kinds[name] == 'typing' else 'for each action'
+    for cause, (cost, size, lines) in worst.items():
+        # Outside a measurement, opening a viewer once can be fine. A listener pays again on every event.
+        serious = cost >= NOTICEABLE_MS and (cause is None or cause.startswith('gate:'))
+        detail = 'Reads the whole session file' if cost == float('inf') else f'In a 4 GB session roughly {about(cost)} {each}'
         runner.findings.add('fail' if serious else 'warn', f'Goes through the whole session history {where}',
-                            'Reads the whole session file' if reads_file(group) else f'In a 4 GB session roughly {about(cost)} {each}',
-                            *(places[cause] for cause in list(group)[:5]))
-
-    if window and added:
-        report(added, times, 'in total' if run['kind'] == 'typing' else 'for each action', True)
-    elif not window:
-        # Reading the history once can be fine when opening a viewer. A listener pays again on every event.
-        for cause, methods in added.items():
-            report({cause: methods}, max(methods.values()), 'each time', cause.startswith('gate:'))
+                            f'{detail} (size {size:,})', *lines)
 
 
 def lookups(window, sources):
@@ -118,14 +123,14 @@ def prove(runner, table):
     without = runner.run(runner.last, [])
     expect('the extension is missing', bool(without['failed'] or without['problems']) and not without['exhausted'])
     for name, measured in table.items():
-        if measured.kind == 'key':
+        if measured.has_keys:
             silent = runner.run(runner.last, [runner.versions['new']], swallowKeys=name)
             # Another failure proves nothing about these keys, and neither does one the scenario ignores.
             expect(f'the keys in "{name}" do nothing', silent['keysMissed'] and bool(silent['failed'] or silent['problems']))
     # Slow down redraws at the large size only, each measurement by a bit more than its limit allows.
     rule = 'growthMs' if runner.last else 'ms'
     budgets = {name: limits.get(name, {}).get(rule, verdicts.GROWTH_MS if runner.last else None)
-               for name, measured in table.items() if measured.kind in ('key', 'typing')}
+               for name, measured in table.items() if measured.has_keys or measured.kind == 'typing'}
     budgets = {name: ms for name, ms in budgets.items() if ms is not None}
     if budgets:
         try:

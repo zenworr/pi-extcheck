@@ -24,7 +24,7 @@ export function createMeasurements(host: Host, spec: { swallowKeys?: string; slo
   return {
     windows, outside,
     get current() { return current; },
-    async measure(name, times, step, { warmup = WARM_UP } = {}) {
+    async measure(name, times, step, { warmup = WARM_UP, clock = "step" } = {}) {
       for (let i = 0; i < warmup; i++) await step(i);
       await record(name, async measurement => {
         const samples: number[] = [], longest: number[] = [];
@@ -33,10 +33,11 @@ export function createMeasurements(host: Host, spec: { swallowKeys?: string; slo
           const from = performance.now();
           await step(warmup + i);
           const { presses } = measurement;
-          samples.push(presses.length ? presses.reduce((a, b) => a + b) : performance.now() - from);
+          if (clock === "keys" && !presses.length) throw Error(`${name}: clock "keys" needs a press with shows or gone in every step`);
+          samples.push(clock === "keys" ? presses.reduce((a, b) => a + b) : performance.now() - from);
           longest.push(...presses);
         }
-        return { kind: longest.length ? "key" : "step", samples, longest };
+        return { kind: clock === "keys" ? "key" : "step", samples, longest };
       });
     },
     async typing(name, work, { scroll } = {}) {

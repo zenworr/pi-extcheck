@@ -76,8 +76,8 @@ export default {
 `model` plays the model for every session, including subagents. `run` is the user. [`sandbox/types.d.ts`](sandbox/types.d.ts) describes everything. For editor support, map `pi-extcheck` to that file under `paths` in `tsconfig.json`. Nothing has to be installed.
 
 - **Two sizes show what gets slower.** Every round runs both. By default one action may take 16 ms longer at the large size, and nothing may block Pi for over 500 ms. With one size, set absolute limits. Limits need a reason.
-- **Keys and the clock are outside Pi**, so a frozen Pi can't stop the clock. Counting and timing are separate runs.
-- **What wasn't proven to happen isn't a pass.** A failed tool call, a reply that ends in an error, a missing screen, a failed `t.check`, an operation still pending when `run` returns or a limit without a measurement makes the result inconclusive. A crash or hang is a problem.
+- **The terminal driver times key presses outside Pi**, so a frozen Pi can't stop its clock. Counting and timing are separate runs.
+- **Sending input alone isn’t a test.** Check an outcome with `t.check`, `t.sees`, `t.gone`, `t.output`, `t.press` with `shows` or `gone`, an explicit prompt ending, or `t.settle`. A measurement also counts. A failed tool call, a reply that ends in an error, a missing screen, a failed `t.check`, an operation still pending when `run` returns or a limit without a measurement makes the result inconclusive. A crash or hang is a problem.
 - **`--prove` breaks things on purpose.** It removes the extension, swallows the measured keys and slows down redraws. If the scenario doesn't notice, it measures something else. Run it when you write or change one.
 - **The general checks also apply**: passes over the history, errors, and redraws that go on afterwards. `accept` can excuse a known cost with a reason. It stays in the report, and `npm:` packages can't excuse themselves.
 
@@ -103,9 +103,9 @@ Some things need no function of their own:
 
 Extensions from outside the package need `--with PATH` on the command line, so that a scenario can't decide what the sandbox shows.
 
-`t.measure` times presses with `shows` or `gone`, not the setup around them. Without such presses it times the whole step. Use a distinctive match: `shows` looks at redrawn lines, not individual changed characters. The screen tracks normal Pi output, not every intermediate frame or complex emoji sequence.
+`t.measure` times the **whole step**, including anything you await after pressing a key. To isolate key latency from setup such as streaming a reply, pass `{ clock: "keys" }` as the fourth argument. That sums only presses with `shows` or `gone` and requires at least one per step. Use a distinctive match: `shows` looks at redrawn lines, not individual changed characters. The screen tracks normal Pi output, not every intermediate frame or complex emoji sequence.
 
-The large size is the reference for history costs. Both sizes are timed and compared for growing entry lookups. Between runs the project is restored and appends to the session are discarded. In-place rewrites of existing session entries aren't isolated.
+Each size is checked against the same size of the old version for history passes, idle redraws and errors. The report shows the worst additional history cost, not the sum across sizes. Between runs the project and sessions up to 50 MB are restored. Larger sessions must be append-only: the checker removes appends instead of copying gigabytes every round.
 
 Tips: grow the content through real tool calls. Let every sample do the same work, for example with a reply you continue yourself (`t.stream`, `t.delta`) instead of one that streams on its own. Mark heavy scenarios `slow`, so that they only run when named. Check that a scenario fails on the version before a fix you know.
 

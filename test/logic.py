@@ -215,7 +215,8 @@ class FakeRunner(Runner):
 
     def __init__(self, answer, old=False, accept=(), trusted=True):
         self.scenario = Scenario('s', None, 'items', [1, 2], 0, {}, accept, None, [{}, {}], {}, False)
-        self.report, self.answer, self.last, self.kinds, self.known_errors = Report(), answer, 1, None, []
+        self.report, self.answer, self.last, self.kinds = Report(), answer, 1, None
+        self.known_errors, self.reported = {}, set()
         self.findings = Findings(self.report, self.scenario, trusted)
         self.versions = {'new': target(), **({'old': target('old')} if old else {})}
         self.sources = Sources(*self.versions.values())
@@ -245,6 +246,14 @@ class ScenarioRules(unittest.TestCase):
         excuse = [dict(finding='a.ts', why='.')]
         self.assertEqual(self.count(reading(2000), accept=excuse), ['note'])
         self.assertEqual(self.count(reading(2000), accept=excuse, trusted=False), ['fail'])
+
+    def test_compare_like_sizes(self):
+        # A toggle can enable an expensive footer at size one, then turn it off at size two.
+        def footer(side, index, options):
+            if index == (0 if side == 'new' else 1):
+                return played({'getBranch': {'footer': 20}}, {'footer': 2000}, errors=['oops'], after=dict(frames=8))
+            return played()
+        self.assertEqual(self.count(footer, old=True), ['fail', 'fail', 'warn'])
 
     def test_history_beside_measurements(self):
         def row(cause, ms, method='getBranch'):
@@ -341,11 +350,12 @@ class Files(unittest.TestCase):
     def test_rewind_never_follows_a_link(self):
         file, outside = session_file(self.d / 's'), self.d / 'outside'
         small_entries(file, 20)
-        length = file.stat().st_size
+        original = file.read_bytes()
+        length = len(original)
         with open(file, 'a') as f:
             f.write('more')
         rewind(file, length)
-        self.assertEqual(file.stat().st_size, length)
+        self.assertEqual(file.read_bytes(), original)
         outside.write_text('x' * 99_999)
         file.unlink()
         file.symlink_to(outside)

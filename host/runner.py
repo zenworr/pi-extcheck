@@ -16,6 +16,7 @@ class Session:
     file: Path
     length: int
     entries: int
+    original: bytes | None = None
 
     @staticmethod
     def of(file):
@@ -25,17 +26,18 @@ class Session:
             except (ValueError, AttributeError):
                 raise Stop('unclear', 'The scenario is not valid', 'The session script did not write a session header') from None
             length = file.stat().st_size
-            entries = HUGE_ENTRIES if length > 50_000_000 else 1 + f.read().count(b'\n')
+            f.seek(0)
+            original = f.read() if length <= 50_000_000 else None
         if project != str(project_of(file)):
             raise Stop('unclear', 'The scenario is not valid', 'The session script must record its working directory as the cwd of the session')
-        return Session(file, length, entries)
+        return Session(file, length, original.count(b'\n') if original else HUGE_ENTRIES, original)
 
 
 class Runner:
     def __init__(self, sandbox, scenario, target, against, findings):
         self.sandbox, self.scenario, self.findings = sandbox, scenario, findings
         self.versions = {'new': target, **({'old': against} if against else {})}
-        self.sources, self.known_errors = Sources(target, against), []
+        self.sources, self.known_errors, self.reported = Sources(target, against), {}, set()
         self.last, self.kinds = len(scenario.sizes) - 1, None
         self.place = sandbox.work / 'scenarios' / scenario.name
         self.caches = [self.place / f'cache-{i}' for i in range(len(scenario.sizes))]
@@ -67,7 +69,7 @@ class Runner:
     def clean(self, index):
         """Forgets what the last run left behind. Only compiled code stays."""
         session, file = self.sessions[index], self.sessions[index].file
-        rewind(file, session.length)  # Also makes sure that the directory is no link.
+        rewind(file, session.length, session.original)  # Also makes sure that the directory is no link.
         project = project_of(file)
         if project.exists():
             shutil.rmtree(project)
@@ -82,18 +84,24 @@ class Runner:
         return self.sandbox.run('scenario', self.sessions[index].file, extensions, heap=self.scenario.heap, cache=self.caches[index],
                                 size=self.scenario.sizes[index], files=self.scenario.files[index], **self.scenario.options, **options)
 
-    def play(self, side, index, **options):
-        """A run that has to work."""
-        result = self.run(index, [self.versions[side]], **options)
-        # Errors first. They often explain why the scenario got stuck.
-        if side == 'old':
-            self.known_errors += result['errors']
-        for error in new_errors(self.sources, result['errors'], self.known_errors) if side == 'new' else ():
-            self.known_errors.append(error)
-            self.findings.add('fail', 'Threw an error', error)
-        stop_if(trouble(result, f'the scenario at size {self.scenario.sizes[index]:,}', 'the old version' if side == 'old' else None))
-        self.require_same_measurements(result['windows'])
-        return result
+    def play_sizes(self, side, count=False, **slow):
+        """Run sizes together under the same load, unless memory is tight. Judge them in order."""
+        def play(index):
+            return self.run(index, [self.versions[side]], count=count, **(slow if index == self.last else {}))
+        with ThreadPoolExecutor(1 if self.scenario.heap else 2) as pool:
+            results = list(pool.map(play, range(len(self.scenario.sizes))))
+        for index, result in enumerate(results):
+            size = self.scenario.sizes[index]
+            if side == 'old':
+                self.known_errors.setdefault(index, set()).update(result['errors'])
+            else:
+                for error in new_errors(self.sources, result['errors'], self.known_errors.get(index, ())):
+                    if error not in self.reported:
+                        self.reported.add(error)
+                        self.findings.add('fail', 'Threw an error', f'At size {size:,}: {error}')
+            stop_if(trouble(result, f'the scenario at size {size:,}', 'the old version' if side == 'old' else None))
+            self.require_same_measurements(result['windows'])
+        return results
 
     def require_same_measurements(self, windows):
         kinds = {name: window['kind'] for name, window in windows.items() if window['samples']}
@@ -101,16 +109,11 @@ class Runner:
         if different := set(self.kinds.items()) ^ set(kinds.items()) or set(windows) - set(kinds):
             raise Stop('unclear', 'Not every run measured the same things', ', '.join(sorted({d if isinstance(d, str) else d[0] for d in different})))
 
-    def each_size(self, work):
-        """All sizes at once, so that other load on the machine slows all of them. Not if they need much memory."""
-        with ThreadPoolExecutor(1 if self.scenario.heap else 2) as pool:
-            return list(pool.map(work, range(len(self.scenario.sizes))))
-
     def measure(self, rounds, table, sides=None, **slow):
         """Adds rounds to a table of measurements. Every other one runs backwards, so that drift cancels out."""
         for r in range(rounds):
             for side in list(sides or self.versions)[::-1 if r % 2 else 1]:
-                results = self.each_size(lambda i: self.play(side, i, **(slow if i == self.last else {})))
+                results = self.play_sizes(side, **slow)
                 for i, result in enumerate(results):
                     for name, window in result['windows'].items():
                         table.setdefault(name, verdicts.Measurement(window['kind'])).add(side, i, window)

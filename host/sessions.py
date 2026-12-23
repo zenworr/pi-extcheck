@@ -84,12 +84,11 @@ def open_session(file, flags=os.O_RDONLY):
     return fd
 
 
-def rewind(file, length):
-    """Forgets what the last run appended."""
-    fd = open_session(file, os.O_WRONLY)
-    try:
-        if os.fstat(fd).st_size < length:
+def rewind(file, length, original=None):
+    """Pi can rewrite a session during migration. Large generated sessions only need appends undone."""
+    with open(open_session(file, os.O_WRONLY), 'wb') as out:
+        if original is not None:
+            out.write(original)
+        elif os.fstat(out.fileno()).st_size < length:
             raise CheckFailed('the extension shortened the session file')
-        os.ftruncate(fd, length)
-    finally:
-        os.close(fd)
+        out.truncate(length)

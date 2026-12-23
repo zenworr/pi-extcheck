@@ -308,6 +308,8 @@ def misuse(d, check):
             (place / 'index.ts').write_text(f'export default (pi: any) => {{ {extension} }};')
         (place / 'extcheck/x.ts').write_text(f'export default {{ {more} model: {model}, async run(t) {{ {run} }} }};')
         player(check, 'x')(code, wanted, place)
+    for action in ('', 'await t.prompt("/missing-command");', 'await t.press("alt+j");'):
+        flow('nothing was checked or measured', action)
     good = 'await t.prompt("hi"); t.check(true, "fine");'
     flow(r'ended \"error\"', good, model='(_, t) => t.fail("no")')
     flow(r'ended \"aborted\"', 'const p = t.prompt("hi"); await t.delta("a", "x"); await t.press("escape"); await p; t.check(true, "");', model='(_, t) => t.stream("a")')
@@ -322,6 +324,12 @@ def misuse(d, check):
     first = '({ turn }, t) => turn === 1 ? t.stream("s") : "Fine."'
     flow('write_note failed', streamed.replace('TOOL', 'write_note'), model=first)
     slow = 'pi.registerShortcut("alt+j", { handler: async (ctx: any) => { ctx.ui.setWidget("ok", ["Started"]); await new Promise(r => setTimeout(r, 40)); BODY } });'
+    loading = slow.replace('40', '180').replace('BODY', 'ctx.ui.setWidget("ok", ["Loaded"]);')
+    step = 'async () => { await t.press("alt+j", { shows: /Started/ }); await t.sees(/Loaded/); }'
+    limit = 'limits: { open: { ms: 100, why: "wait for the data" } },'
+    flow('is too slow', f'await t.measure("open", 1, {step}, {{ warmup: 0 }});', code=1, extension=loading, more=limit)
+    flow('', f'await t.measure("open", 1, {step}, {{ warmup: 0, clock: "keys" }});', code=0, extension=loading, more=limit)
+    flow('needs a press', 'await t.measure("open", 1, () => t.sleep(1), { clock: "keys" });')
     flow('SHORTCUT_FAILED', 'await t.press("alt+j", { shows: /Started/ }); await t.sleep(100);', code=1, extension=slow.replace('BODY', 'throw Error("SHORTCUT_FAILED");'))
     flow('', 'await t.press("alt+j"); await t.settle(); t.check(true, "");', code=0, extension=slow.replace('BODY', 'pi.sendUserMessage("late");'))
     flow('listens for turn_end', good, code=1, extension='pi.on("turn_end", () => {});')

@@ -11,8 +11,10 @@ class Measurement:
     """One thing a scenario measured, in all rounds."""
     kind: str  # key: timed key presses. typing. step: anything else. value: a number of the scenario
     runs: dict = field(default_factory=dict)  # {(side, size index): [(typical, worst) of each round]}
+    has_keys: bool = False  # Whole steps can include screen-checked presses too.
 
     def add(self, side, index, window):
+        self.has_keys |= self.kind == 'key' or self.kind == 'step' and bool(window.get('longest'))
         typical = max(statistics.median(times) for times in (window['samples'], window.get('scrolls')) if times)
         worst = max([window.get('work', {}).get('freeze', 0), *window.get('longest', [])])
         self.runs.setdefault((side, index), []).append((typical, worst))

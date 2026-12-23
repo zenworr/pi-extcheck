@@ -53,7 +53,7 @@ export interface Scenario {
   grows?: string;
   /** The saved session Pi opens: a number of entries (default 2,000, or 0 for a new one), "big" (583 MB), "huge" (4.1 GB), or a script run as
    * `node SCRIPT FILE SIZE` in the project directory. It has to record that directory as the session's cwd, and can also
-   * prepare the project, for example with git. */
+   * prepare the project, for example with git. Sessions over 50 MB must be append-only. */
   session?: number | "big" | "huge" | string;
   /** Files to create before Pi starts. Names start with project/, where Pi works, or agent/, its configuration directory.
    * Those that start with #! can be run. */
@@ -89,7 +89,8 @@ export interface Scenario {
   model(request: Request, t: Tools): Replies | Promise<Replies>;
   /** Respond to dialogs before the first screen using the keyboard and screen. */
   starting?(t: Tools): Promise<void>;
-  /** What the user does. With several functions, Pi quits after each and starts again with the same files and session. */
+  /** Check an outcome or take a measurement. Sending input alone does not count.
+   * With several functions, Pi quits after each and starts again with the same files and session. */
   run: ((t: Tools) => Promise<void>) | ((t: Tools) => Promise<void>)[];
   /** Runs whenever Pi exits. Check here that nothing was left behind. Can't wait for anything. */
   exit?(t: Tools): void;
@@ -165,9 +166,9 @@ export interface Tools {
   resize(size: { columns?: number; rows?: number }): Promise<void>;
 
   // Measuring
-  /** Repeat a step and time its presses with `shows` or `gone`, or all of the step if it has none.
+  /** Time the entire step, including awaited work. Use clock: "keys" to time only presses with `shows` or `gone`.
    * The first 3 repetitions don't count. Use { warmup: 0 } to measure the first use. */
-  measure(name: string, times: number, step: (i: number) => Promise<unknown>, options?: { warmup?: number }): Promise<void>;
+  measure(name: string, times: number, step: (i: number) => Promise<unknown>, options?: { warmup?: number; clock?: "step" | "keys" }): Promise<void>;
   /** Type into the prompt ten times a second while the work goes on. The prompt needs the keyboard.
    * With `scroll`, it also pages up through the conversation until this text is drawn. */
   typing(name: string, work: () => Promise<unknown>, options?: { scroll?: RegExp }): Promise<void>;

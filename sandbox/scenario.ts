@@ -49,36 +49,40 @@ function driverRequests(send: Host["send"]) {
 }
 
 /** What a scenario started and didn't wait for would be missing in the result, and so would its errors. */
-function watchPromises(tools: Tools, problem: (text: string) => void) {
-  const unfinished = new Map<object, string>();
-  for (const [name, work] of Object.entries(Object.getOwnPropertyDescriptors(tools))) {
-    if (typeof work.value !== "function" || name === "until") continue; // The model waits there, not the user.
-    (tools as any)[name] = (...args: any[]) => {
-      const result = work.value(...args);
-      if (typeof result?.then !== "function") return result;
-      const [first] = args, key = {};
-      unfinished.set(key, `t.${name}(${typeof first === "string" ? JSON.stringify(first.slice(0, 40)) : first instanceof RegExp ? first : ""})`);
-      result.then(() => unfinished.delete(key), (error: unknown) => { unfinished.delete(key); problem(messageOf(error)); });
+function pendingOperations(problem: (text: string) => void) {
+  const pending = new Map<Promise<unknown>, string>();
+  function track<A extends unknown[], R>(name: string, work: (...args: A) => Promise<R>) {
+    return (...args: A) => {
+      const result = work(...args), first = args[0];
+      pending.set(result, `t.${name}(${typeof first === "string" ? JSON.stringify(first.slice(0, 40)) : first instanceof RegExp ? first : ""})`);
+      result.then(() => pending.delete(result), error => { pending.delete(result); problem(messageOf(error)); });
       return result;
     };
   }
-  return () => [...new Set(unfinished.values())];
+  return { track, unfinished: () => [...new Set(pending.values())] };
 }
 
 export function scenarioScript(scenario: Scenario, spec: { size: number; project: string; swallowKeys?: string; slowFrames: Record<string, number> }, host: Host): Script {
   const driver = driverRequests(host.send), stopped = Promise.withResolvers<void>();
-  let valid = true, keysMissed = false;
+  let valid = true, keysMissed = false, checked = false;
   const problem = (text: string) => { valid = false; host.problem(text.slice(0, 1500)); };
   const measurements = createMeasurements(host, spec, driver.ask, problem), model = createModel(problem);
   const prompts = followPrompts(host, text => driver.ask("prompt", { text }));
 
+  const { track, unfinished } = pendingOperations(problem);
   const t: Tools = {
     size: spec.size, home: process.env.HOME!, project: spec.project,
     get session() { return host.main.session.sessionFile; },
     ...model.tools,
-    prompt: prompts.prompt,
-    settle: prompts.settle,
-    async press(key, { shows, gone, fresh = Boolean(measurements.current), within } = {}) {
+    delta: track("delta", model.tools.delta),
+    finish: track("finish", model.tools.finish),
+    arrived: track("arrived", model.tools.arrived),
+    prompt: track("prompt", async (text, options) => {
+      await prompts.prompt(text, options);
+      if (options?.ends) checked = true;
+    }),
+    settle: track("settle", async options => { await prompts.settle(options); checked = true; }),
+    press: track("press", async (key, { shows, gone, fresh = Boolean(measurements.current), within } = {}) => {
       const measurement = measurements.current, swallowed = measurement?.swallowKeys, data = swallowed ? "" : encodeKey(key);
       if (!shows && !gone) return void await driver.ask("write", { data });
       try {
@@ -88,25 +92,25 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
         if (swallowed) keysMissed = true;
         throw error;
       }
-    },
-    async sees(shows, options) { await driver.ask("see", { shows: pattern(shows), ...options }); },
-    async gone(shown, options) { await driver.ask("gone", { shown: pattern(shown), ...options }); },
-    async output(written, options) { await driver.ask("output", { written: pattern(written), ...options }); },
-    async screen() {
+    }),
+    sees: track("sees", async (shows, options) => { await driver.ask("see", { shows: pattern(shows), ...options }); }),
+    gone: track("gone", async (shown, options) => { await driver.ask("gone", { shown: pattern(shown), ...options }); }),
+    output: track("output", async (written, options) => { await driver.ask("output", { written: pattern(written), ...options }); }),
+    screen: track("screen", async () => {
       await new Promise(resolve => setTimeout(resolve, FRAME_MS));
       return readable(await driver.ask("screen"));
-    },
-    async resize(size) { await driver.ask("resize", size); },
-    measure: measurements.measure,
-    typing: measurements.typing,
+    }),
+    resize: track("resize", async size => { await driver.ask("resize", size); }),
+    measure: track("measure", measurements.measure),
+    typing: track("typing", measurements.typing),
     value: measurements.value,
-    sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    sleep: track("sleep", ms => new Promise<void>(resolve => setTimeout(resolve, ms))),
     check(ok: any, what) {
+      checked = true;
       if (typeof ok?.then === "function") problem(`t.check got a promise instead of a value: ${what}`); // It would always be true.
       if (!ok) problem(`check failed: ${what}`);
     },
   };
-  const unfinished = watchPromises(t, problem);
 
   async function run() {
     host.counters.cut();
@@ -123,7 +127,7 @@ export function scenarioScript(scenario: Scenario, spec: { size: number; project
     if (watchIdle) await host.counters.calm(3_000);
     const outside = [...measurements.outside, host.counters.cut()];
     if (watchIdle) await new Promise(resolve => setTimeout(resolve, 500));
-    host.send({ event: "finished", windows: measurements.windows, outside, after: host.counters.cut(), inventory: host.inventory, keysMissed, session: t.session });
+    host.send({ event: "finished", checked, windows: measurements.windows, outside, after: host.counters.cut(), inventory: host.inventory, keysMissed, session: t.session });
   }
 
   return {

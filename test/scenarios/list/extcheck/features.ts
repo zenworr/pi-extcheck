@@ -12,6 +12,7 @@ export default {
   accept: [{ finding: "Keeps redrawing", why: "test/run.py uses a list that does this on purpose" }],
   async model({ agent, turn, messages }, t) {
     t.check(!agent && messages.length > 0, "the main session asked");
+    if (turn === 1) t.check(messages.filter(m => m.role === "user").length === 61, "complete migrated history");
     if (turn === 1) return [t.reply("Two calls."), t.call("fill", { count: 3 }), t.call("missing", {}, { mayFail: true })];
     if (turn === 2) return "Filled.";
     if (turn === 3) { await t.until("gate"); return t.stream("answer"); }

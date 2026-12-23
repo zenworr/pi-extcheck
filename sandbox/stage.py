@@ -55,6 +55,7 @@ class Stage:
     def __init__(self, t, spec):
         self.t, self.timeout, self.typing, self.waits = t, spec['timeout'], None, []
         self.shown, self.seen = set(), set()  # Texts that a press has shown, patterns that were on the screen
+        self.observed = False
         self.unarmed = not spec['extensions']  # --prove: one failure is all it has to show.
         huge = bool(spec['nodeArgs'])  # A huge session can block Pi for long.
         self.freeze, self.patience = 60 if huge else 5, 3 if spec['swallowKeys'] or self.unarmed else 60 if huge else 10
@@ -113,6 +114,7 @@ class Stage:
 
     def look(self, wait):
         if wait.look():
+            self.observed = True
             self.waits.remove(wait)
             self.t.send('answer', id=wait.id, ms=max(0, self.t.heard_at - wait.began) * 1000)
 
@@ -206,6 +208,7 @@ class Stage:
 
 def play(t, spec, result):
     """Every part has its own Pi. They share the home, the project and the session."""
+    checked = False
     for part in range(spec['parts']):
         if part:
             t.start(spec, part)
@@ -225,6 +228,7 @@ def play(t, spec, result):
             require_life(t, error)
             t.problem(str(error))
             return
+        checked |= stage.observed or finished['checked']
         result.update(inventory=finished['inventory'], after=finished['after'])
         result['outside'] += finished['outside']
         if twice := set(result['windows']) & set(finished['windows']):
@@ -235,3 +239,5 @@ def play(t, spec, result):
             return
         spec['session'] = finished['session']
         result['quit'] = t.quit(ask=True)
+    if not checked and not result['windows']:
+        t.problem('nothing was checked or measured; assert an outcome with t.check, t.sees or a press with shows or gone')
