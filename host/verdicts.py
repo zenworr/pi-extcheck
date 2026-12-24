@@ -52,6 +52,10 @@ def over(values, budget):
     """Whether values stay over (True) or within (False) a budget. None: too noisy to say."""
     middle = statistics.median(values)
     noise = statistics.median(abs(a - b) for a, b in zip(values, values[1:])) if len(values) > 1 else 0
+    # A single unusual round affects both neighbouring differences. After six unanimous rounds,
+    # cap that noise by twice the median deviation. Alternating high and low rounds keep their full spread.
+    if len(values) >= 6 and all(v <= budget for v in values):
+        noise = min(noise, 2 * statistics.median(abs(v - middle) for v in values))
     most = -(-5 * len(values) // 6)
     if sum(v > budget for v in values) >= most and middle - noise > budget:
         return True

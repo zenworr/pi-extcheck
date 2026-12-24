@@ -172,6 +172,17 @@ class ScenarioVerdicts(unittest.TestCase):
                                  ([90, 90, 90, 90, 2, 2], None), ([20, 60] * 3, None), ([0, 15] * 3, None)):
             self.assertIs(verdicts.over(values, 16), expected, values)
 
+    def test_unanimous_rounds_with_a_noisy_pair(self):
+        growth = [4.6, -20.8, 14.94, 1.14, 5.64, 4.38]
+        self.assertIsNone(verdicts.over(growth[:3], 16), 'still collect the extra rounds')
+        self.assertEqual(self.levels([30] * 6, [30 + delta for delta in growth]), {})
+        growth[2] = 16
+        self.assertIs(verdicts.over(growth, 16), False)
+        growth[2] = 16.01
+        self.assertIsNone(verdicts.over(growth, 16), 'a split verdict still needs the original noise margin')
+        self.assertIs(verdicts.over([17, 18, 19, 18, 19, 18], 16), True)
+        self.assertIs(verdicts.over([1, 1, 1, 15.9, 15.9, 15.9], 16), False, 'do not inflate previously small noise')
+
     def test_inconclusive_rounds_show_the_metric_that_was_judged(self):
         m = verdicts.Measurement('typing')
         for small, large, old, worst in [(120, 130, 129, 140), (100, 364.5, 300, 2891), (410, 402.5, 490, 420)]:
