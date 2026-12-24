@@ -24,10 +24,12 @@ export interface Host {
   problem(text: string): void;
 }
 
-/** Whether a file belongs to the extension. A scenario can live in the package it tests. */
+// Both the selected Pi bundle and the scenario can live inside the package under test.
+const piBundle = path.dirname(spec.cli), scenarios = spec.scenario && path.dirname(spec.scenario);
 function inside(file = "") {
   const under = (root: string) => file === root || file.startsWith(root + "/");
-  return !(spec.scenario && under(path.dirname(spec.scenario))) && spec.extensions.some((e: { roots: string[] }) => e.roots.some(under));
+  if (under(piBundle) || (scenarios && under(scenarios))) return false;
+  return spec.extensions.some((e: { roots: string[] }) => e.roots.some(under));
 }
 
 /** Writes to a file, so that errors survive a crash and the exit. */

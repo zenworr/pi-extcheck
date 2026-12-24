@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from host import check as standard
 from host.cli import examine, prepare
-from host.target import CheckFailed
+from host.target import CheckFailed, locate
 
 HERE = Path(__file__).resolve().parent
 EXTENSIONS = HERE / 'extensions'
@@ -116,6 +116,24 @@ def dependencies(d, check):
     (d / 'node_modules/linked').symlink_to(d / 'linked')
     check(0, '', d / 'packages/a')
     check(0, '', d / 'ext/index.js')
+
+
+@group
+def nested_pi(d, check):
+    """The selected Pi bundle lives beside a dependency that makes Pi rebuild the context."""
+    pi = locate()
+    modules = d / 'node_modules'
+    cli = modules / pi.cli.relative_to(pi.modules)
+    # A symlink resolves back outside the target. Copy the bundle and its TypeScript loader, not the whole install.
+    shutil.copytree(pi.cli.parent, cli.parent)
+    shutil.copy(pi.cli.parents[2] / 'package.json', cli.parents[2])
+    jiti = next(p / 'node_modules/jiti' for p in pi.cli.parents if (p / 'node_modules/jiti').is_dir())
+    shutil.copytree(jiti, modules / 'jiti')
+    files(d, package_json=MODULE, index_js='import read from "helper"; export default pi => pi.on("message_end", (_, ctx) => read(ctx));',
+          node_modules__helper__index_js='module.exports = ctx => ctx.getContextUsage();')
+    (d / 'extcheck').mkdir()
+    (d / 'extcheck/ask.ts').write_text('export default { model: () => "Fine.", async run(t) { await t.prompt("hello", { ends: "well" }); } };')
+    check(0, 'node_modules/helper/index.js:1 (message_end): buildSessionProjection', d, '--pi', cli, '--scenario', 'ask', never='pi-coding-agent/')
 
 
 @group
