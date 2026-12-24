@@ -120,6 +120,8 @@ Extensions from outside the package need `--with PATH` on the command line, so t
 
 `t.measure` times the **whole step**, including anything you await after pressing a key. To isolate key latency from setup such as streaming a reply, pass `{ clock: "keys" }` as the fourth argument. That sums only presses with `shows` or `gone` and requires at least one per step. Use a distinctive match: `shows` looks at redrawn lines, not individual changed characters. The screen tracks normal Pi output, not every intermediate frame or complex emoji sequence.
 
+If a scenario measurement varies too much to judge, the finding lists the values for each round in order, including any extra rounds. For growth it shows large minus small; for `--against` it shows new minus old. The same details appear in `--json`.
+
 Each size is checked against the same size of the old version for history passes, idle redraws and errors. The report shows the worst additional history cost, not the sum across sizes. Between runs the project and sessions up to 50 MB are restored. Larger sessions must be append-only: the checker removes appends instead of copying gigabytes every round.
 
 Tips: grow the content through real tool calls. Let every sample do the same work, for example with a reply you continue yourself (`t.stream`, `t.delta`) instead of one that streams on its own. Mark heavy scenarios `slow`, so that they only run when named.

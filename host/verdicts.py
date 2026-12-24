@@ -51,6 +51,12 @@ def differences(new, old):
     return [n - o for n, o in zip(new, old)]
 
 
+def per_round(metric, values, unit):
+    """Show the actual input to over(), including paired differences rather than differences of medians."""
+    suffix = f' ({unit.strip()})' if unit else ''
+    return f'\n{metric} per round{suffix}: ' + ', '.join(f'{v:g}' for v in values)
+
+
 def judge(name, measured, sizes, limit):
     """All verdicts on one measurement."""
     last, is_value = len(sizes) - 1, measured.kind == 'value'
@@ -66,8 +72,11 @@ def judge(name, measured, sizes, limit):
         if rule == 'worstMs' and level == 'ok' and max(values) > budget:
             above = sum(v > budget for v in values)
             note = f'"{name}" passed worstMs at size {sizes[last]:,}: {above} of {len(values)} rounds exceeded {budget:,g} ms'
-        found.append(Verdict(rule, level, f'"{name}" {title}' if exceeded is not None else f'"{name}" varied too much to judge',
-                             f'{detail}; the limit is {budget:,g}{unit}{reason}', note))
+        detail = f'{detail}; the limit is {budget:,g}{unit}{reason}'
+        if exceeded is None:
+            metric = {'ms': 'Typical time', 'worstMs': 'Longest block', 'growthMs': 'Growth (large − small)', 'max': 'Value'}[rule]
+            detail += per_round(metric, values, unit)
+        found.append(Verdict(rule, level, f'"{name}" {title}' if exceeded is not None else f'"{name}" varied too much to judge', detail, note))
 
     meant = LIMITS['value' if is_value else 'other']
     for key in sorted(set(limit) - {'why', *meant}):
@@ -99,5 +108,6 @@ def against_old(name, new, old, unit, size):
     if worse:
         return Verdict('against', 'fail', f'"{name}" is {"slower" if unit else "higher"} than in the old version', detail)
     if worse is None and not over([-c for c in change], allowed):
+        detail += per_round('Change (new − old)', change, unit)
         return Verdict('against', 'unclear', f'"{name}" varied too much to compare with the old version', detail)
     return Verdict('against', 'ok', f'"{name}" is no worse than in the old version', detail)

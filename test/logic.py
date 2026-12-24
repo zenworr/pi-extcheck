@@ -172,6 +172,27 @@ class ScenarioVerdicts(unittest.TestCase):
                                  ([90, 90, 90, 90, 2, 2], None), ([20, 60] * 3, None), ([0, 15] * 3, None)):
             self.assertIs(verdicts.over(values, 16), expected, values)
 
+    def test_inconclusive_rounds_show_the_metric_that_was_judged(self):
+        m = verdicts.Measurement('typing')
+        for small, large, old, worst in [(120, 130, 129, 140), (100, 364.5, 300, 2891), (410, 402.5, 490, 420)]:
+            m.add('new', 0, dict(samples=[small]))
+            m.add('new', 1, dict(samples=[large], work=dict(freeze=worst)))
+            m.add('old', 1, dict(samples=[old]))
+        found = verdicts.judge('typing', m, [1, 2], dict(ms=250, why='responsive'))
+        self.assertEqual({v.rule: v.detail.splitlines()[-1] for v in found if v.level == 'unclear'}, {
+            'ms': 'Typical time per round (ms): 130, 364.5, 402.5',
+            'worstMs': 'Longest block per round (ms): 140, 2891, 420',
+            'growthMs': 'Growth (large − small) per round (ms): 10, 264.5, -7.5',
+            'against': 'Change (new − old) per round (ms): 1, 64.5, -87.5',
+        })
+        values = verdicts.Measurement('value')
+        for n in (1, 1.2, 1):
+            values.add('new', 0, dict(samples=[n]))
+        for budget, level in [(1.05, 'unclear'), (2, 'ok'), (0, 'fail')]:
+            v, = verdicts.judge('ratio', values, [1], dict(max=budget, why='one pass'))
+            self.assertEqual(v.level, level)
+            self.assertEqual('Value per round: 1, 1.2, 1' in v.detail, level == 'unclear')
+
     def test_growth(self):
         self.assertEqual(self.levels([2, 2, 2], [9, 10, 9]), {})
         self.assertEqual(self.levels([2, 2, 2], [30, 31, 30]), {'growthMs': 'fail'})
