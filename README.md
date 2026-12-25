@@ -120,6 +120,8 @@ Extensions from outside the package need `--with PATH` on the command line, so t
 
 `t.measure` times the **whole step**, including anything you await after pressing a key. To isolate key latency from setup such as streaming a reply, pass `{ clock: "keys" }` as the fourth argument. That sums only presses with `shows` or `gone` and requires at least one per step. Use a distinctive match: `shows` looks at redrawn lines, not individual changed characters. The screen tracks normal Pi output, not every intermediate frame or complex emoji sequence.
 
+`t.typing` sends an edit, waits for it to appear, then immediately corrects it. The indented rows show each part separately: the median of the round medians and, in parentheses, the slowest observed paint. `--json` includes the samples in milliseconds under `runs[].edits`, one `{initial, correction}` pair of arrays per timing round. These rows are diagnostic. The timing limits still use the pooled edit median or the scroll median, whichever is slower, and `worstMs` still checks the longest block.
+
 If a scenario measurement varies too much to judge, the finding lists the values for each round in order, including any extra rounds. For growth it shows large minus small; for `--against` it shows new minus old. The same details appear in `--json`.
 
 Each size is checked against the same size of the old version for history passes, idle redraws and errors. The report shows the worst additional history cost, not the sum across sizes. Between runs the project and sessions up to 50 MB are restored. Larger sessions must be append-only: the checker removes appends instead of copying gigabytes every round.

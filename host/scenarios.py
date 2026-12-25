@@ -143,9 +143,15 @@ def play(sandbox, scenario, target, against, report, rounds, proving, trusted):
     except Stop as stop:
         findings.add(*stop.args)
         return None
+
+    def summary(m, side, i):
+        run = dict(version=side, size=scenario.sizes[i], typical=statistics.median(m.typical(side, i)), worst=max(m.worst(side, i)))
+        if m.kind == 'typing':
+            run['edits'] = m.edits[side, i]
+        return run
+
     return dict(grows=scenario.grows, rounds=max((len(m.typical('new', 0)) for m in table.values()), default=0),
-                measured={name: dict(kind=m.kind, runs=[dict(version=side, size=scenario.sizes[i], typical=statistics.median(m.typical(side, i)),
-                                                             worst=max(m.worst(side, i))) for side, i in m.runs]) for name, m in table.items()})
+                measured={name: dict(kind=m.kind, runs=[summary(m, side, i) for side, i in m.runs]) for name, m in table.items()})
 
 
 def measure(runner, rounds):

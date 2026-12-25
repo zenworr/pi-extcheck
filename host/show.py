@@ -1,5 +1,5 @@
 """Prints the report for people."""
-import sys
+import statistics, sys
 
 from .bench import UNIT
 from .findings import plural
@@ -49,9 +49,21 @@ def show_scenario(name, played, against):
     print(f"\n{name}: {played['grows'] or 'nothing grows'} ({plural(played['rounds'], 'round')})")
     heads = [f"{run['size']:,}" + (f" {run['version']}" if against else '') for run in next(iter(played['measured'].values()))['runs']]
     print(f"  {'typical ms (longest block)':30}" + ''.join(f'{head:>20}' for head in heads))
+
+    def cell(typical, peak):
+        worst = '' if peak is None else f'({peak:.0f})'
+        return f'{typical:12,.1f} {worst:>7}'
+
+    def edits(run, key):
+        rounds = [r[key] for r in run['edits']]
+        return cell(statistics.median(map(statistics.median, rounds)), max(map(max, rounds)))
+
     for what, measured in played['measured'].items():
-        worst = lambda run: '' if measured['kind'] == 'value' else f"({run['worst']:.0f})"
-        print(f'  {what:30}' + ''.join(f"{run['typical']:12,.1f} {worst(run):>7}" for run in measured['runs']))
+        runs, kind = measured['runs'], measured['kind']
+        print(f'  {what:30}' + ''.join(cell(run['typical'], None if kind == 'value' else run['worst']) for run in runs))
+        if kind == 'typing':
+            for key, label in (('initial', 'first edit'), ('correction', 'immediate correction')):
+                print(f'    {label:28}' + ''.join(edits(run, key) for run in runs))
 
 
 def show_coverage(details):

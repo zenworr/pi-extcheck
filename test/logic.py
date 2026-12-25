@@ -16,7 +16,7 @@ from host.runner import Runner, Session
 from host.scenario_rules import Findings, count_work, prove
 from host.scenarios import Scenario, mistakes, play
 from host.sessions import rewind, session_file, small_entries
-from host.show import show_coverage
+from host.show import show_coverage, show_scenario
 from host.target import CheckFailed, Target, imported
 
 ROW = dict(ops={}, programs={}, cost={}, network={}, handlers={}, frames=0, active=0, freeze=0, requests=1, subagents=[], answer='',
@@ -295,6 +295,24 @@ class ScenarioRules(unittest.TestCase):
                 return played({'getBranch': {'footer': 20}}, {'footer': 2000}, errors=['oops'], after=dict(frames=8))
             return played()
         self.assertEqual(self.count(footer, old=True), ['fail', 'fail', 'warn'])
+
+    def test_typing_reports_first_edits_and_corrections_separately(self):
+        def answer(side, index, options):
+            base = 9000 if options.get('count') else (600 if side == 'new' else 610) + index
+            samples = [base, 1, base + 50, 2, base + 100, 3]
+            return played(windows=dict(x=dict(window(kind='typing', samples=samples), longest=samples)))
+        runner = FakeRunner(answer, old=True)
+        with patch('host.scenarios.Runner', return_value=runner), redirect_stderr(StringIO()):
+            result = play(None, runner.scenario, target(), target('old'), runner.report, 3, False, True)
+        runs = result['measured']['x']['runs']
+        self.assertEqual([r['typical'] for r in runs], [301.5, 302, 306.5, 307], 'existing pooled metric')
+        self.assertEqual(runs[1]['edits'], [dict(initial=[601, 651, 701], correction=[1, 2, 3])] * 3)
+        self.assertEqual(runs[-1]['edits'][0]['initial'][0], 611)
+        self.assertEqual(runner.report.exit_code(), 1, 'longest block is still enforced')
+        with redirect_stdout(StringIO()) as output:
+            show_scenario('example', result, True)
+        self.assertIn('first edit 650.0 (700) 651.0 (701)', ' '.join(output.getvalue().split()))
+        self.assertIn('immediate correction 2.0 (3)', ' '.join(output.getvalue().split()))
 
     def test_passing_peak_is_explained_after_the_extra_rounds(self):
         blocks = iter([1347, 100, 100, 100, 100, 100])

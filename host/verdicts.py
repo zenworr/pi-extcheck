@@ -12,12 +12,17 @@ class Measurement:
     kind: str  # key: timed key presses. typing. step: anything else. value: a number of the scenario
     runs: dict = field(default_factory=dict)  # {(side, size index): [(typical, worst) of each round]}
     has_keys: bool = False  # Whole steps can include screen-checked presses too.
+    edits: dict = field(default_factory=dict)  # Typing diagnostics by (side, size index), not additional verdicts.
 
     def add(self, side, index, window):
         self.has_keys |= self.kind == 'key' or self.kind == 'step' and bool(window.get('longest'))
         typical = max(statistics.median(times) for times in (window['samples'], window.get('scrolls')) if times)
         worst = max([window.get('work', {}).get('freeze', 0), *window.get('longest', [])])
         self.runs.setdefault((side, index), []).append((typical, worst))
+        if self.kind == 'typing':
+            # Stage.Typing.edit sends an initial edit followed immediately by its correction.
+            samples = window['samples']
+            self.edits.setdefault((side, index), []).append(dict(initial=samples[::2], correction=samples[1::2]))
 
     def typical(self, side, index):
         return [typical for typical, _ in self.runs[side, index]]
