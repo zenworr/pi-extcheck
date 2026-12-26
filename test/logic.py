@@ -306,13 +306,34 @@ class ScenarioRules(unittest.TestCase):
             result = play(None, runner.scenario, target(), target('old'), runner.report, 3, False, True)
         runs = result['measured']['x']['runs']
         self.assertEqual([r['typical'] for r in runs], [301.5, 302, 306.5, 307], 'existing pooled metric')
-        self.assertEqual(runs[1]['edits'], [dict(initial=[601, 651, 701], correction=[1, 2, 3])] * 3)
+        self.assertEqual(runs[1]['edits'], [dict(initial=[601, 651, 701], correction=[1, 2, 3], scrolls=[],
+                                                editCount=6, editMedian=302, scrollCount=0, scrollMedian=None)] * 3)
         self.assertEqual(runs[-1]['edits'][0]['initial'][0], 611)
         self.assertEqual(runner.report.exit_code(), 1, 'longest block is still enforced')
         with redirect_stdout(StringIO()) as output:
             show_scenario('example', result, True)
         self.assertIn('first edit 650.0 (700) 651.0 (701)', ' '.join(output.getvalue().split()))
         self.assertIn('immediate correction 2.0 (3)', ' '.join(output.getvalue().split()))
+        self.assertNotIn('scrolls', output.getvalue())
+
+    def test_sparse_scrolls_remain_in_the_gate(self):
+        def answer(side, index, options):
+            edits = [2, 1, 3, 1, 2, 1]
+            scrolls = [60, 1] if index else [3]
+            return played(windows=dict(x=dict(window(kind='typing', samples=edits), scrolls=scrolls, longest=edits + scrolls)))
+        runner = FakeRunner(answer)
+        with patch('host.scenarios.Runner', return_value=runner), redirect_stderr(StringIO()):
+            result = play(None, runner.scenario, target(), None, runner.report, 3, False, True)
+        small, large = result['measured']['x']['runs']
+        self.assertEqual((small['typical'], large['typical'], large['worst']), (3, 30.5, 60))
+        self.assertEqual(large['edits'][0]['scrolls'], [60, 1])
+        self.assertEqual(runner.report.exit_code(), 1)
+        with redirect_stdout(StringIO()) as output:
+            show_scenario('example', result, False)
+        text = ' '.join(output.getvalue().split())
+        self.assertIn('edits (n per round) 1.5 n=6 1.5 n=6', text)
+        self.assertIn('scrolls (n per round) 3.0 n=1 30.5 n=2', text)
+        self.assertIn('Fewer than 3 scrolls', text)
 
     def test_passing_peak_is_explained_after_the_extra_rounds(self):
         blocks = iter([1347, 100, 100, 100, 100, 100])

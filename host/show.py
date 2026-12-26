@@ -58,10 +58,24 @@ def show_scenario(name, played, against):
         rounds = [r[key] for r in run['edits']]
         return cell(statistics.median(map(statistics.median, rounds)), max(map(max, rounds)))
 
+    def sample_summary(run, key):
+        counts = [r[key + 'Count'] for r in run['edits']]
+        low, high = min(counts), max(counts)
+        n = str(low) if low == high else f'{low}–{high}'
+        medians = [r[key + 'Median'] for r in run['edits'] if r[key + 'Count']]
+        typical = f'{statistics.median(medians):,.1f}' if medians else '—'
+        return f'{typical:>10} n={n:<7}'
+
     for what, measured in played['measured'].items():
         runs, kind = measured['runs'], measured['kind']
         print(f'  {what:30}' + ''.join(cell(run['typical'], None if kind == 'value' else run['worst']) for run in runs))
         if kind == 'typing':
+            counts = [r['scrollCount'] for run in runs for r in run['edits']]
+            if any(counts):
+                for key, label in (('edit', 'edits'), ('scroll', 'scrolls')):
+                    print(f'    {label + " (n per round)":28}' + ''.join(sample_summary(run, key) for run in runs).rstrip())
+                if min(counts) < 3:
+                    print('    Fewer than 3 scrolls in at least one round; the first scroll can dominate the median.')
             for key, label in (('initial', 'first edit'), ('correction', 'immediate correction')):
                 print(f'    {label:28}' + ''.join(edits(run, key) for run in runs))
 
