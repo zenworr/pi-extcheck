@@ -122,7 +122,9 @@ Extensions from outside the package need `--with PATH` on the command line, so t
 
 `t.typing` sends an edit, waits for it to appear, then immediately corrects it. The indented rows show each part separately: the median of the round medians and, in parentheses, the slowest observed paint. With scrolling, the report also shows the pooled edit and scroll medians separately, with the sample count or range per round. Each round still uses the slower of those two medians for timing limits. `worstMs` still checks the longest block.
 
-The driver pages up after edit pairs 1, 4, 7 and so on. With one or two scrolls the first can dominate the median. More rounds repeat the same cadence. To measure sustained scrolling, keep real work going for more edit pairs at both sizes rather than adding idle time. `--json` includes one record per timing round under `runs[].edits`: `editCount`, `editMedian`, `scrollCount`, `scrollMedian` (null if none) and the ordered `initial`, `correction` and `scrolls` samples in milliseconds.
+The driver pages up after edit pairs 1, 4, 7 and so on. With one or two scrolls the first can dominate the median. More rounds repeat the same cadence. To measure sustained scrolling, keep real work going for more edit pairs at both sizes rather than adding idle time.
+
+In `--json`, each typing run has an `edits` array in round order, including retries. Compare the same array index across versions or sizes. Each record gives the number of paints (`editCount`, including corrections), `editMedian`, `scrollCount`, `scrollMedian` and which median determined the round's typical time (`dominant`: `edit`, `scroll` or `tie`). It also gives medians and peaks for initial edits and corrections, plus `firstScroll` and `scrollPeak`. Times are in milliseconds; absent timings are null.
 
 If a scenario measurement varies too much to judge, the finding lists the values for each round in order, including any extra rounds. For growth it shows large minus small; for `--against` it shows new minus old. The same details appear in `--json`.
 

@@ -306,9 +306,10 @@ class ScenarioRules(unittest.TestCase):
             result = play(None, runner.scenario, target(), target('old'), runner.report, 3, False, True)
         runs = result['measured']['x']['runs']
         self.assertEqual([r['typical'] for r in runs], [301.5, 302, 306.5, 307], 'existing pooled metric')
-        self.assertEqual(runs[1]['edits'], [dict(initial=[601, 651, 701], correction=[1, 2, 3], scrolls=[],
-                                                editCount=6, editMedian=302, scrollCount=0, scrollMedian=None)] * 3)
-        self.assertEqual(runs[-1]['edits'][0]['initial'][0], 611)
+        self.assertEqual(runs[1]['edits'], [dict(initialMedian=651, initialPeak=701, correctionMedian=2, correctionPeak=3,
+                                                editCount=6, editMedian=302, scrollCount=0, scrollMedian=None, firstScroll=None,
+                                                scrollPeak=None, dominant='edit')] * 3)
+        self.assertEqual(runs[-1]['edits'][0]['initialMedian'], 661)
         self.assertEqual(runner.report.exit_code(), 1, 'longest block is still enforced')
         with redirect_stdout(StringIO()) as output:
             show_scenario('example', result, True)
@@ -326,7 +327,8 @@ class ScenarioRules(unittest.TestCase):
             result = play(None, runner.scenario, target(), None, runner.report, 3, False, True)
         small, large = result['measured']['x']['runs']
         self.assertEqual((small['typical'], large['typical'], large['worst']), (3, 30.5, 60))
-        self.assertEqual(large['edits'][0]['scrolls'], [60, 1])
+        self.assertEqual(large['edits'][0]['dominant'], 'scroll')
+        self.assertEqual(large['edits'][0]['firstScroll'], 60)
         self.assertEqual(runner.report.exit_code(), 1)
         with redirect_stdout(StringIO()) as output:
             show_scenario('example', result, False)
@@ -334,6 +336,21 @@ class ScenarioRules(unittest.TestCase):
         self.assertIn('edits (n per round) 1.5 n=6 1.5 n=6', text)
         self.assertIn('scrolls (n per round) 3.0 n=1 30.5 n=2', text)
         self.assertIn('Fewer than 3 scrolls', text)
+
+    def test_typing_diagnostics_align_across_retries_and_versions(self):
+        # Equal round medians can hide a change of which latency the gate used.
+        large = {'new': iter([(4, 10), (7, 7), (10, 4)] * 2), 'old': iter([(8, 3)] * 6)}
+        def answer(side, index, options):
+            edit, scroll = next(large[side]) if index and not options.get('count') else (1, 2)
+            return played(windows=dict(x=dict(window(kind='typing', samples=[edit] * 6), scrolls=[scroll])))
+        runner = FakeRunner(answer, old=True)
+        with patch('host.scenarios.Runner', return_value=runner), redirect_stderr(StringIO()):
+            result = play(None, runner.scenario, target(), target('old'), runner.report, 3, False, True)
+        self.assertEqual(runner.report.exit_code(), 2)
+        self.assertEqual(result['rounds'], 6)
+        runs = result['measured']['x']['runs']
+        self.assertEqual([r['dominant'] for r in runs[1]['edits']], ['scroll', 'tie', 'edit'] * 2)
+        self.assertEqual([r['dominant'] for r in runs[3]['edits']], ['edit'] * 6)
 
     def test_passing_peak_is_explained_after_the_extra_rounds(self):
         blocks = iter([1347, 100, 100, 100, 100, 100])

@@ -24,8 +24,13 @@ class Measurement:
         self.runs.setdefault((side, index), []).append((typical, worst))
         if self.kind == 'typing':
             # Typing.edit sends an initial edit followed immediately by its correction.
-            self.edits.setdefault((side, index), []).append(dict(initial=samples[::2], correction=samples[1::2], scrolls=scrolls,
-                                                                editCount=len(samples), editMedian=median, scrollCount=len(scrolls), scrollMedian=scroll))
+            initial, correction = samples[::2], samples[1::2]
+            dominant = 'edit' if scroll is None or median > scroll else 'scroll' if scroll > median else 'tie'
+            self.edits.setdefault((side, index), []).append(dict(
+                editCount=len(samples), editMedian=median, scrollCount=len(scrolls), scrollMedian=scroll, dominant=dominant,
+                initialMedian=statistics.median(initial), initialPeak=max(initial),
+                correctionMedian=statistics.median(correction) if correction else None, correctionPeak=max(correction, default=None),
+                firstScroll=scrolls[0] if scrolls else None, scrollPeak=max(scrolls, default=None)))
 
     def typical(self, side, index):
         return [typical for typical, _ in self.runs[side, index]]

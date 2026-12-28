@@ -55,8 +55,10 @@ def show_scenario(name, played, against):
         return f'{typical:12,.1f} {worst:>7}'
 
     def edits(run, key):
-        rounds = [r[key] for r in run['edits']]
-        return cell(statistics.median(map(statistics.median, rounds)), max(map(max, rounds)))
+        rounds = [r for r in run['edits'] if r[key + 'Median'] is not None]
+        if not rounds:
+            return f'{"—":>20}'
+        return cell(statistics.median(r[key + 'Median'] for r in rounds), max(r[key + 'Peak'] for r in rounds))
 
     def sample_summary(run, key):
         counts = [r[key + 'Count'] for r in run['edits']]
