@@ -78,7 +78,7 @@ def show_scenario(name, played, against):
                     print(f'    {label + " (n per round)":28}' + ''.join(sample_summary(run, key) for run in runs).rstrip())
                 if min(counts) < 3:
                     print('    Fewer than 3 scrolls in at least one round; the first scroll can dominate the median.')
-            for key, label in (('initial', 'first edit'), ('correction', 'immediate correction')):
+            for key, label in (('initial', 'initial edits'), ('correction', 'immediate correction')):
                 print(f'    {label:28}' + ''.join(edits(run, key) for run in runs))
 
 

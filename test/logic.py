@@ -313,7 +313,7 @@ class ScenarioRules(unittest.TestCase):
         self.assertEqual(runner.report.exit_code(), 1, 'longest block is still enforced')
         with redirect_stdout(StringIO()) as output:
             show_scenario('example', result, True)
-        self.assertIn('first edit 650.0 (700) 651.0 (701)', ' '.join(output.getvalue().split()))
+        self.assertIn('initial edits 650.0 (700) 651.0 (701)', ' '.join(output.getvalue().split()))
         self.assertIn('immediate correction 2.0 (3)', ' '.join(output.getvalue().split()))
         self.assertNotIn('scrolls', output.getvalue())
 
