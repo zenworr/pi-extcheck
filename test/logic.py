@@ -4,7 +4,7 @@ import copy, sys, tempfile, unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from host import check, verdicts
@@ -513,6 +513,37 @@ class Files(unittest.TestCase):
         place = tempfile.TemporaryDirectory()
         self.addCleanup(place.cleanup)
         self.d = Path(place.name).resolve()
+
+    def test_session_entries(self):
+        file = session_file(self.d)
+        small_entries(file, 0)
+        header = file.read_bytes()
+        for body, count in [(b'', 0), (b'{}\n', 1), (b'{}\n{}', 2)]:
+            file.write_bytes(header + body)
+            self.assertEqual(Session.of(file), Session(file, len(header + body), count, header + body))
+
+    def test_large_custom_session(self):
+        file = session_file(self.d)
+        small_entries(file, 0)
+        with file.open('r+b') as f:
+            f.seek(0, 2)
+            f.write(b'{}\n')
+            f.seek(50_000_000)  # Sparse stand-in for a very long entry.
+            f.write(b'{}\n{}')
+        self.assertEqual(Session.of(file), Session(file, file.stat().st_size, 3))
+
+    def test_generated_session_uses_reported_entries(self):
+        def generate(file, kind, pi):
+            small_entries(file, 0)
+            with file.open('ab') as f:
+                f.truncate(50_000_001)
+            return dict(entries=12_345)
+
+        scenario = Mock(session='big', sizes=[1])
+        scenario.name = 's'
+        with patch('host.runner.realistic_session', generate):
+            runner = Runner(Mock(work=self.d), scenario, target(), None, None)
+        self.assertEqual(runner.sessions[0].entries, 12_345)
 
     def test_rewind_never_follows_a_link(self):
         file, outside = session_file(self.d / 's'), self.d / 'outside'

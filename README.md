@@ -129,7 +129,7 @@ In `--json`, each typing run has an `edits` array in round order, including retr
 
 If a scenario measurement varies too much to judge, the finding lists the values for each round in order, including any extra rounds. For growth it shows large minus small; for `--against` it shows new minus old. The same details appear in `--json`.
 
-Each size is checked against the same size of the old version for history passes, idle redraws and errors. The report shows the worst additional history cost, not the sum across sizes. Between runs the project and sessions up to 50 MB are restored. Larger sessions must be append-only: the checker removes appends instead of copying gigabytes every round.
+Each size is checked against the same size of the old version for history passes, idle redraws and errors. The report shows the worst additional history cost, not the sum across sizes. For history costs, the checker uses the built-in generator's entry count or counts JSONL records after the header once when preparing a custom session. Between runs the project and sessions up to 50 MB are restored. Larger sessions must be append-only: the checker removes appends instead of copying gigabytes every round.
 
 Tips: grow the content through real tool calls. Let every sample do the same work, for example with a reply you continue yourself (`t.stream`, `t.delta`) instead of one that streams on its own. Mark heavy scenarios `slow`, so that they only run when named.
 

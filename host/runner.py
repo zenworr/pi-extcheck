@@ -7,7 +7,7 @@ from pathlib import Path
 from . import verdicts
 from .findings import Sources, Stop, new_errors, stop_if, trouble
 from .sandbox import COMPILED
-from .sessions import HUGE_ENTRIES, SIZES, open_session, project_of, realistic_session, rewind, session_file, small_entries
+from .sessions import SIZES, open_session, project_of, realistic_session, rewind, session_file, small_entries
 
 
 @dataclass(frozen=True)
@@ -19,18 +19,26 @@ class Session:
     original: bytes | None = None
 
     @staticmethod
-    def of(file):
+    def of(file, entries=None):
         with open(open_session(file), 'rb') as f:
             try:
                 project = json.loads(f.readline()).get('cwd')
             except (ValueError, AttributeError):
                 raise Stop('unclear', 'The scenario is not valid', 'The session script did not write a session header') from None
+            if project != str(project_of(file)):
+                raise Stop('unclear', 'The scenario is not valid', 'The session script must record its working directory as the cwd of the session')
             length = file.stat().st_size
             f.seek(0)
             original = f.read() if length <= 50_000_000 else None
-        if project != str(project_of(file)):
-            raise Stop('unclear', 'The scenario is not valid', 'The session script must record its working directory as the cwd of the session')
-        return Session(file, length, original.count(b'\n') if original else HUGE_ENTRIES, original)
+            if entries is None:
+                chunks = (original,) if original is not None else iter(lambda: f.read(1024 * 1024), b'')
+                entries = -1  # Exclude the session header.
+                partial = False
+                for chunk in chunks:
+                    entries += chunk.count(b'\n')
+                    partial = not chunk.endswith(b'\n')
+                entries += partial
+        return Session(file, length, entries, original)
 
 
 class Runner:
@@ -47,17 +55,18 @@ class Runner:
 
     def create_session(self, index, size):
         file, kind = session_file(self.place / f'session-{index}'), self.scenario.session
+        entries = None
         if isinstance(kind, int):
             small_entries(file, kind)
         elif kind in SIZES:
-            realistic_session(file, kind, self.sandbox.pi)
+            entries = realistic_session(file, kind, self.sandbox.pi)['entries']
         else:
             script = self.scenario.file.parent / kind
             if not script.is_file():
                 raise Stop('unclear', 'The scenario is not valid', f'There is no session script {kind}')
             if failed := self.sandbox.run('session', file, scenario=str(self.scenario.file), script=str(script), size=size)['failed']:
                 raise Stop('unclear', 'The session could not be created', failed)
-        session = Session.of(file)
+        session = Session.of(file, entries)
         project_of(file).rename(self.prepared(file))
         return session
 
