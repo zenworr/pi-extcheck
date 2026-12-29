@@ -56,6 +56,13 @@ EXPECT = {
     'abort': (2, ['not measured', 'cancelled'], None),
     'block': (2, ['not measured', 'tool hook broke'], None),
 }
+# A nested getEntries() can produce the same finding even if the outer counter breaks.
+OUTER = {
+    'deltas': ('stream', 'getTree'),
+    'boundary': ('reply', '_buildBoundaryContext'),
+    'settle': ('reply', '_buildBoundaryContext'),
+    'usage': ('reply', 'buildSessionProjection'),
+}
 MODULE = '{"type": "module", "pi": {"extensions": ["./index.js"]}}'
 GROUPS = {}
 
@@ -79,13 +86,18 @@ def compare(code, found, text, expected, wanted, never='', findings=None):
     return f"{'; '.join(wrong)}\n    {text}" if wrong else ''
 
 
-def run(expected, wanted, *args, never='', findings=None):
+def run(expected, wanted, *args, never='', findings=None, outer=None):
     """Runs the checker and returns what is wrong with its verdict."""
     argv = [str(a) for a in args]
     try:
         parsed, pi, target, found = prepare(argv)
-        report = examine(parsed, pi, target, found)[1]
+        _, report, _, raw = examine(parsed, pi, target, found)
         wrong = compare(report.exit_code(), report.items, json.dumps(report.items, ensure_ascii=False), expected, wanted, never, findings)
+        if outer and not wrong:
+            phase, method = outer
+            calls = raw['new']['phases'][phase]['ops'].get(method, {})
+            if not calls.keys() - {'pi'}:
+                wrong = f'no {method} attributed to the extension during {phase}'
     except CheckFailed as error:
         wrong = compare(3, [], str(error), expected, wanted)
     return wrong and f"{' '.join(argv)}: {wrong}"
@@ -102,7 +114,7 @@ def files(d, **contents):
 def spaces(d, check):
     files(d / 'space root', package_json=MODULE, index_js="""export default pi => pi.on("session_start", (_e, ctx) => ctx.ui.setWidget("w", () => ({
       render: () => [String(ctx.sessionManager.getBranch().length)], invalidate() {} })));""")
-    check(1, 'index.js:2', d / 'space root')
+    check(1, 'index.js:2: getBranch', d / 'space root')
 
 
 @group
@@ -382,7 +394,7 @@ def main():
             start = lambda *args, _=results[name], **options: _.append((pool.submit(run, *args, **options), lambda: run(*args, **options)))
             if name in EXPECT:
                 code, wanted, number = EXPECT[name]
-                start(code, wanted, EXTENSIONS / f'{name}.ts', findings=number)
+                start(code, wanted, EXTENSIONS / f'{name}.ts', findings=number, outer=OUTER.get(name))
             else:
                 place = Path(d) / name
                 place.mkdir()

@@ -10,6 +10,10 @@ permissions:
 
 jobs:
   check:
+    strategy:
+      fail-fast: false
+      matrix:
+        pi: ["1.11.0", "1.12.0"]
     # The 24.04 hosted image denies the user namespaces needed by the sandbox.
     runs-on: ubuntu-22.04
     timeout-minutes: 20
@@ -26,7 +30,7 @@ jobs:
           node-version: 24
       - name: Install Pi outside the checkout
         run: |
-          npm install --prefix "$RUNNER_TEMP/pi" --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.11.0
+          npm install --prefix "$RUNNER_TEMP/pi" --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@${{ matrix.pi }}
           echo "$RUNNER_TEMP/pi/node_modules/.bin" >> "$GITHUB_PATH"
       - run: ./pi-extcheck test/extensions/clean.ts
       - run: python3 test/run.py

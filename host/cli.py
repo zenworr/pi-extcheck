@@ -74,6 +74,9 @@ def play_scenarios(args, sandbox, target, against, report, found):
 
 def run(args, sandbox, target, against, report, found):
     """Returns the details for the report and the raw results."""
+    version = sandbox.pi.version
+    if not version.startswith(('1.11.', '1.12.')):
+        report.add('note', f'Written for Pi 1.11 and 1.12; this is {version}', 'New expensive paths in Pi may be missing.')
     details, raw = {}, {}
     try:
         if args.bench:
@@ -89,8 +92,6 @@ def examine(args, pi, target, found):
     """Returns the report, its details and the raw results."""
     against = find_extension(args.against, pi) if args.against else None
     report = Report()
-    if not pi.version.startswith('1.11.'):
-        report.add('note', f'Written for Pi 1.11; this is {pi.version}', 'New expensive paths in Pi may be missing.')
     work = Path(tempfile.mkdtemp(prefix='pi-extcheck-', dir=os.environ.get('TMPDIR', '/var/tmp')))
     try:
         details, raw = run(args, Sandbox(pi, work, args.keep), target, against, report, found)

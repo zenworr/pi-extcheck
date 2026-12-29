@@ -13,7 +13,7 @@ It starts the installed Pi in a real terminal with a scripted model and a synthe
 
 ## Quick start
 
-On Linux with [Pi](https://pi.dev) 1.11 installed, clone the repository. There is no build step or Python package to install.
+On Linux with [Pi](https://pi.dev) 1.11 or 1.12 installed, clone the repository. There is no build step or Python package to install.
 
 ```sh
 git clone https://github.com/zenworr/pi-extcheck.git
@@ -156,9 +156,9 @@ Skills, MCP servers and Pi without its terminal, including subagents that run as
 
 ## Requirements
 
-Linux 5.12+ with unprivileged user namespaces, `unshare`, `setpriv` and `pivot_root` (util-linux), system Python 3.11+ and a Node installation of Pi 1.11. Tested with Node 24 and Pi 1.11.0. Some containers and distributions restrict user namespaces; the checker cannot run there without support for nested namespaces and mounts.
+Linux 5.12+ with unprivileged user namespaces, `unshare`, `setpriv` and `pivot_root` (util-linux), system Python 3.11+ and a Node installation of Pi 1.11 or 1.12. CI runs the full suite on Pi 1.11.0 and 1.12.0 with Node 24. Some containers and distributions restrict user namespaces; the checker cannot run there without support for nested namespaces and mounts.
 
-It counts by patching Pi's internals. If one is missing after a Pi update, it stops with an error. It can't notice a new expensive path in Pi, so review `HISTORY` in `host/findings.py` and `sandbox/counters.ts` for each new minor version.
+Other Pi versions get a note in the report. The checker counts by patching Pi's internals. If one is missing after a Pi update, it stops with an error. It can't notice a new expensive path in Pi, so review `HISTORY` in `host/findings.py` and `sandbox/counters.ts` for each new minor version.
 
 ## Development
 
