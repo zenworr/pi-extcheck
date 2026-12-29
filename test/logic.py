@@ -2,6 +2,7 @@
 """Fast tests of the rules, with made-up results. Nothing here starts Pi."""
 import copy, sys, tempfile, unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -234,6 +235,10 @@ class ScenarioVerdicts(unittest.TestCase):
         self.assertEqual(self.levels([1] * 3, [900] * 3, dict(max=800, why='.'), kind='value'), {'max': 'fail'})
         self.assertEqual(self.levels([1] * 3, [1] * 3, dict(ms=800, why='.'), kind='value'), {'ms': 'unclear'})
         self.assertEqual(self.levels([1] * 3, [1] * 3, dict(max=800, why='.')), {'max': 'unclear'})
+        m = verdicts.Measurement('value')
+        m.add('new', 0, dict(samples=[1234567]))
+        v, = verdicts.judge('bytes', m, [1], dict(max=1234566, why='fits'))
+        self.assertIn('1,234,567 at size 1; the limit is 1,234,566', v.detail)
 
     def test_old_version(self):
         self.assertEqual(self.levels([1] * 6, [12] * 6, old=[6] * 6), {'against': 'fail'})
@@ -249,6 +254,34 @@ class ScenarioVerdicts(unittest.TestCase):
         m = verdicts.Measurement('typing')
         m.add('new', 0, dict(samples=[1, 1, 1], scrolls=[90, 95]))
         self.assertEqual(m.typical('new', 0), [92.5])
+
+    def test_typing_compares_like_actions_even_when_the_headline_does_not_change(self):
+        for action in ('editing', 'scrolling'):
+            m = verdicts.Measurement('typing')
+            for i in (0, 1):
+                for side in ('new', 'old'):
+                    for _ in range(3):
+                        changed = 25 if i and side == 'new' else 2
+                        edit, scroll = (changed, 40) if action == 'editing' else (40, changed)
+                        m.add(side, i, dict(samples=[edit] * 16, scrolls=[scroll] * 3))
+                    self.assertEqual(m.typical(side, i), [40] * 3)
+            found = verdicts.judge('typing', m, [10, 20], dict(ms=50, why='responsive'))
+            problems = [v for v in found if v.level != 'ok']
+            self.assertCountEqual([v.rule for v in problems], ['growthMs', 'against'])
+            self.assertTrue(all(v.level == 'fail' and action in v.title for v in problems))
+            self.assertEqual(sum(v.rule == 'worstMs' for v in found), 2, 'one freeze check per size')
+
+    def test_sparse_scrolls_do_not_hide_other_failures_or_shift_pairs(self):
+        m = verdicts.Measurement('typing')
+        for old in ([60], [], [4, 4, 4]):
+            m.add('old', 0, dict(samples=[2] * 6, scrolls=old))
+            m.add('new', 0, dict(samples=[10] * 6, scrolls=[50]))
+        found = verdicts.judge('type', m, [10], dict(ms=25, why='responsive'))
+        self.assertEqual([(v.rule, v.level) for v in found if v.level != 'ok'],
+                         [('against', 'fail'), ('samples', 'unclear'), ('ms', 'fail')])
+        self.assertIn('editing', next(v.title for v in found if v.rule == 'against'))
+        self.assertIn('scrolling', next(v.title for v in found if v.rule == 'ms' and v.level == 'fail'))
+        self.assertIn('old at size 10', next(v.detail for v in found if v.rule == 'samples'))
 
     def test_reserved_files(self):
         def errors(name):
@@ -360,19 +393,34 @@ class ScenarioRules(unittest.TestCase):
         text = ' '.join(output.getvalue().split())
         self.assertIn('edits (n per round) 1.5 n=6 1.5 n=6', text)
         self.assertIn('scrolls (n per round) 3.0 n=1 30.5 n=2', text)
-        self.assertIn('Fewer than 3 scrolls', text)
+        self.assertIn('Fewer than 3 scrolls', str(runner.report.items))
+
+    def test_short_scroll_bursts_get_enough_samples_even_in_a_slow_scenario(self):
+        def answer(side, index, options):
+            return played(windows=dict(x=dict(window(kind='typing', samples=[2] * 4), scrolls=[3])))
+        runner = FakeRunner(answer)
+        runner.scenario = replace(runner.scenario, slow=True)
+        with patch('host.scenarios.Runner', return_value=runner), redirect_stderr(StringIO()):
+            result = play(None, runner.scenario, target(), None, runner.report, 3, False, True)
+        self.assertEqual(result['rounds'], 3)
+        self.assertEqual(runner.report.exit_code(), 0)
 
     def test_typing_diagnostics_align_across_retries_and_versions(self):
         # Mixed results must preserve the order of the paired samples on retry.
+        order = []
         large = {'new': iter([(4, 11), (7, 7), (10, 4)] * 2), 'old': iter([(8, 3)] * 6)}
         def answer(side, index, options):
-            edit, scroll = next(large[side]) if index and not options.get('count') else (1, 2)
+            edit, scroll = 1, 2
+            if index and not options.get('count'):
+                order.append(side)
+                edit, scroll = next(large[side])
             return played(windows=dict(x=dict(window(kind='typing', samples=[edit] * 6), scrolls=[scroll])))
         runner = FakeRunner(answer, old=True)
         with patch('host.scenarios.Runner', return_value=runner), redirect_stderr(StringIO()):
             result = play(None, runner.scenario, target(), target('old'), runner.report, 3, False, True)
         self.assertEqual(runner.report.exit_code(), 2)
         self.assertEqual(result['rounds'], 6)
+        self.assertEqual(order, ['new', 'old', 'old', 'new'] * 3)
         runs = result['measured']['x']['runs']
         self.assertEqual([r['dominant'] for r in runs[1]['edits']], ['scroll', 'tie', 'edit'] * 2)
         self.assertEqual([r['dominant'] for r in runs[3]['edits']], ['edit'] * 6)

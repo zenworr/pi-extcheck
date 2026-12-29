@@ -172,7 +172,8 @@ export interface Tools {
    * The first 3 repetitions don't count. Use { warmup: 0 } to measure the first use. */
   measure(name: string, times: number, step: (i: number) => Promise<unknown>, options?: { warmup?: number; clock?: "step" | "keys" }): Promise<void>;
   /** Type into the prompt ten times a second while the work goes on. The prompt needs the keyboard.
-   * With `scroll`, it also pages up through the conversation until this text is drawn. */
+   * With `scroll`, it also pages up through the conversation until this text is drawn.
+   * Edits and scrolls use the same time limits, checked separately. */
   typing(name: string, work: () => Promise<unknown>, options?: { scroll?: RegExp }): Promise<void>;
   /** Record a number of your own, such as memory in MiB. Limit it with max. */
   value(name: string, number: number): void;

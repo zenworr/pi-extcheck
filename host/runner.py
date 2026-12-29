@@ -120,7 +120,8 @@ class Runner:
 
     def measure(self, rounds, table, sides=None, **slow):
         """Adds rounds to a table of measurements. Every other one runs backwards, so that drift cancels out."""
-        for r in range(rounds):
+        start = len(next(iter(table.values())).runs['new', 0]) if table else 0
+        for r in range(start, start + rounds):
             for side in list(sides or self.versions)[::-1 if r % 2 else 1]:
                 results = self.play_sizes(side, **slow)
                 for i, result in enumerate(results):
