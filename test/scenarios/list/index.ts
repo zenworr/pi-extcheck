@@ -18,6 +18,7 @@ export default function (pi: any) {
         if (key === "q") return done();
         if (MODE === "crash" && at > 5) process.exit(7);
         if (MODE === "freeze" && at > 5) for (;;);
+        if (MODE === "small" && items.length === 200) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, at === 3 ? 650 : 90);
         at++;
         tui.requestRender();
       },

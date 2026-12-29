@@ -37,12 +37,12 @@ export type Ending = "well" | "error" | "aborted" | "unanswered";
 export interface Limit {
   /** How many ms slower the large size may be than the small one, per action. Default: 16, one frame. */
   growthMs?: number;
-  /** How long one action may typically take at the large size. */
+  /** How long one action may typically take at each size. */
   ms?: number;
-  /** Budget in ms for each round's longest block at the large (or only) size. Judged across rounds, not a hard cap
+  /** Budget in ms for each round's longest block at each size. Judged across rounds, not a hard cap
    * on the maximum shown in the report. Default: 500. */
   worstMs?: number;
-  /** The largest number allowed for a measurement made with t.value. */
+  /** The largest number allowed at each size for a measurement made with t.value. */
   max?: number;
   why: string;
 }

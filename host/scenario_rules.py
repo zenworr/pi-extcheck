@@ -140,7 +140,7 @@ def prove(runner, table):
                 expect(f'redraws are slower in "{name}"', any(v.rule == rule and v.level == 'fail' for v in found))
         except Stop as stop:  # The extension isn't to blame for what was broken here on purpose.
             runner.findings.add('unclear', 'The test with slower redraws did not work', *stop.args[1:])
-    # Test explicit freeze limits independently of sustained redraw delays. Only the last size has this budget.
+    # Test explicit freeze limits independently of sustained redraw delays. One run at the last size exercises the shared rule.
     # Leave room for the event-loop clock's 5 ms sampling interval.
     freezes = {name: limits[name]['worstMs'] + 20 for name in table if 'worstMs' in limits.get(name, {})}
     if freezes:

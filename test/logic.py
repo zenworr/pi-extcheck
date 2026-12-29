@@ -215,6 +215,20 @@ class ScenarioVerdicts(unittest.TestCase):
         self.assertEqual(self.levels([1] * 3, [5] * 3, dict(ms=4, why='.')), {'ms': 'fail'})
         self.assertEqual(self.levels([1] * 3, [5] * 3, worst=600), {'worstMs': 'fail'})
 
+    def test_only_the_smaller_size_regressed(self):
+        for kind, limits, rules in [('step', dict(ms=40), ['ms', 'worstMs']), ('value', dict(max=40), ['max'])]:
+            m = verdicts.Measurement(kind)
+            for i in (0, 1):
+                for _ in range(3):
+                    m.add('old', i, dict(samples=[2]))
+                    m.add('new', i, dict(samples=[2 if i else 90], longest=[2 if i else 650]))
+            found = verdicts.judge('open', m, [200, 20000], dict(limits, why='usable even on short lists'))
+            failures = [v for v in found if v.level != 'ok']
+            self.assertCountEqual([v.rule for v in failures], [*rules, 'against'])
+            for v in failures:
+                self.assertEqual(v.level, 'fail')
+                self.assertIn('at size 200', v.detail)
+
     def test_values(self):
         self.assertEqual(self.levels([1] * 3, [900] * 3, kind='value'), {}, 'without a limit, it is only shown')
         self.assertEqual(self.levels([1] * 3, [900] * 3, dict(max=800, why='.'), kind='value'), {'max': 'fail'})
@@ -349,8 +363,8 @@ class ScenarioRules(unittest.TestCase):
         self.assertIn('Fewer than 3 scrolls', text)
 
     def test_typing_diagnostics_align_across_retries_and_versions(self):
-        # Equal round medians can hide a change of which latency the gate used.
-        large = {'new': iter([(4, 10), (7, 7), (10, 4)] * 2), 'old': iter([(8, 3)] * 6)}
+        # Mixed results must preserve the order of the paired samples on retry.
+        large = {'new': iter([(4, 11), (7, 7), (10, 4)] * 2), 'old': iter([(8, 3)] * 6)}
         def answer(side, index, options):
             edit, scroll = next(large[side]) if index and not options.get('count') else (1, 2)
             return played(windows=dict(x=dict(window(kind='typing', samples=[edit] * 6), scrolls=[scroll])))
@@ -368,7 +382,7 @@ class ScenarioRules(unittest.TestCase):
         def answer(side, index, options):
             run = played()
             if not options.get('count'):
-                run['windows']['x']['work']['freeze'] = next(blocks) if side == 'new' and index == 1 else 2000
+                run['windows']['x']['work']['freeze'] = 2000 if side == 'old' else next(blocks) if index else 100
             return run
         runner = FakeRunner(answer, old=True)
         runner.scenario.limits['x'] = dict(worstMs=1000, why='one second')

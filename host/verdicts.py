@@ -76,19 +76,20 @@ def per_round(metric, values, unit):
 
 def judge(name, measured, sizes, limit):
     """All verdicts on one measurement."""
-    last, is_value = len(sizes) - 1, measured.kind == 'value'
+    is_value = measured.kind == 'value'
     unit = '' if is_value else ' ms'
-    typical = measured.typical('new', last)
     found = []
 
-    def test(rule, values, budget, title, detail):
+    def test(rule, values, budget, title, detail, size=None):
         exceeded = over(values, budget)
         level = {True: 'fail', False: 'ok', None: 'unclear'}[exceeded]
         reason = f" ({limit['why']})" if rule in limit else ''
         note = ''
         if rule == 'worstMs' and level == 'ok' and max(values) > budget:
             above = sum(v > budget for v in values)
-            note = f'"{name}" passed worstMs at size {sizes[last]:,}: {above} of {len(values)} rounds exceeded {budget:,g} ms'
+            note = f'"{name}" passed worstMs at size {size:,}: {above} of {len(values)} rounds exceeded {budget:,g} ms'
+        if size is not None:
+            detail += f' at size {size:,}'
         detail = f'{detail}; the limit is {budget:,g}{unit}{reason}'
         if exceeded is None:
             metric = {'ms': 'Typical time', 'worstMs': 'Longest block', 'growthMs': 'Growth (large − small)', 'max': 'Value'}[rule]
@@ -98,22 +99,24 @@ def judge(name, measured, sizes, limit):
     meant = LIMITS['value' if is_value else 'other']
     for key in sorted(set(limit) - {'why', *meant}):
         found.append(Verdict(key, 'unclear', f'{key} says nothing about "{name}"', f'It can have {", ".join(meant)}.'))
-    if is_value:
-        if 'max' in limit:
-            test('max', typical, limit['max'], 'is too high', f'{statistics.median(typical):,.0f}')
-    else:
-        if last:
-            growth = differences(typical, measured.typical('new', 0))
-            test('growthMs', growth, limit.get('growthMs', GROWTH_MS), 'gets slower as it grows',
-                 f'{statistics.median(growth):+.1f} ms from size {sizes[0]:,} to {sizes[1]:,}')
-        if 'ms' in limit:
-            test('ms', typical, limit['ms'], 'is too slow', f'{statistics.median(typical):.1f} ms')
-        worst = measured.worst('new', last)
-        test('worstMs', worst, limit.get('worstMs', BLOCKED_MS), 'blocks Pi', f'for up to {max(worst):.0f} ms')
-    if ('old', last) in measured.runs:
-        compared = against_old(name, typical, measured.typical('old', last), unit, sizes[last])
-        if compared.level != 'unclear' or not is_value or 'max' in limit:  # Numbers without a limit may be noisy.
-            found.append(compared)
+    for i, size in enumerate(sizes):
+        typical = measured.typical('new', i)
+        if is_value:
+            if 'max' in limit:
+                test('max', typical, limit['max'], 'is too high', f'{statistics.median(typical):,g}', size)
+        else:
+            if i:
+                growth = differences(typical, measured.typical('new', 0))
+                test('growthMs', growth, limit.get('growthMs', GROWTH_MS), 'gets slower as it grows',
+                     f'{statistics.median(growth):+.1f} ms from size {sizes[0]:,} to {size:,}')
+            if 'ms' in limit:
+                test('ms', typical, limit['ms'], 'is too slow', f'{statistics.median(typical):.1f} ms', size)
+            worst = measured.worst('new', i)
+            test('worstMs', worst, limit.get('worstMs', BLOCKED_MS), 'blocks Pi', f'for up to {max(worst):.0f} ms', size)
+        if ('old', i) in measured.runs:
+            compared = against_old(name, typical, measured.typical('old', i), unit, size)
+            if compared.level != 'unclear' or not is_value or 'max' in limit:  # Numbers without a limit may be noisy.
+                found.append(compared)
     return found
 
 

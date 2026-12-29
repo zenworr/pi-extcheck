@@ -264,6 +264,8 @@ def scenario(d, check):
     scroll(0, ['the extension is missing; the keys in', 'do nothing; redraws are slower'], good, '--prove')
     scroll(1, 'gets slower as it grows', list_copy(d, 'slow'))
     scroll(1, 'slower than in the old version', list_copy(d, 'slow'), '--against', good)
+    small = list_copy(d, 'small', ('growthMs: 5', 'ms: 40, worstMs: 500'), ('"scroll", 20', '"scroll", 5'))
+    scroll(1, ['is too slow', 'blocks Pi', 'slower than in the old version', 'at size 200'], small, '--against', good)
     scroll(0, 'Goes through the whole session history', list_copy(d, 'history'))
     scroll(1, 'exited with code 7', list_copy(d, 'crash'))
     scroll(1, 'stopped responding', list_copy(d, 'freeze'))
