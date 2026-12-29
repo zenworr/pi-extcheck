@@ -2,9 +2,10 @@
 import os, statistics, sys
 from concurrent.futures import ThreadPoolExecutor
 
-from .findings import Stop, stop_if, trouble
+from .findings import Sources, Stop, new_errors, stop_if, trouble
 from .sandbox import shortage
 from .sessions import HUGE_HEAP_MIB, realistic_session, rewind, session_file
+from .target import CheckFailed
 
 # Differences below the larger of these aren't worth reporting: absolute, relative.
 TOLERANCE = {'startup': (10, .03), 'typing': (.3, .2), 'reply': (5, .05), 'tools': (10, .05), 'cpu': (60, .03), 'memory': (15, .02)}
@@ -28,6 +29,23 @@ def compare(metric, before, control, extension):
     return dict(before=usual, extension=statistics.median(extension), difference=middle, noise=noise, verdict=verdict)
 
 
+def check_round(runs, target, against, when):
+    """An exception in either reference invalidates the timings, but isn't a new error."""
+    sources = Sources(target, against)
+    role = 'the old version' if against else 'plain Pi'
+    references = [trouble(runs[name], when, role) for name in ('before', 'control')]
+    known = runs['before']['errors'] + runs['control']['errors']
+    if known and not against:
+        raise CheckFailed(f'{when} does not work with plain Pi: {known[0]}')
+    if errors := new_errors(sources, runs['extension']['errors'], known):
+        raise Stop('fail', f'Threw an error during {when}', *errors)
+    for found in references:
+        stop_if(found)
+    stop_if(trouble(runs['extension'], when))
+    if known:
+        raise Stop('unclear', f'The old version threw an error during {when}', *new_errors(sources, known, []))
+
+
 def bench(sandbox, target, against, report, size, pairs):
     """Returns the details for the report and the raw rows."""
     heap = HUGE_HEAP_MIB if size == 'huge' else None
@@ -46,23 +64,23 @@ def bench(sandbox, target, against, report, size, pairs):
 
     def measure(name):
         rewind(files[name], lengths[name])
-        result = sandbox.run('bench', files[name], variants[name], heap=heap, cache=sandbox.work / f'cache-{name}')
-        role = None if name == 'extension' else 'the old version' if against else 'plain Pi'
-        stop_if(trouble(result, 'the benchmark', role))
-        return result['metrics']
+        return sandbox.run('bench', files[name], variants[name], heap=heap, cache=sandbox.work / f'cache-{name}')
 
-    def each(names):
+    def each(names, when):
         with ThreadPoolExecutor(together) as pool:
-            return dict(zip(names, pool.map(measure, names)))
+            runs = dict(zip(names, pool.map(measure, names)))
+        check_round(runs, target, against, when)
+        return {name: run['metrics'] for name, run in runs.items()}
 
     def collect():
         for i in range(pairs):
-            print(f'Round {len(rows["before"]) + 1}…', file=sys.stderr)
-            for name, metrics in each([*variants][i % 3:] + [*variants][:i % 3]).items():
+            number = len(rows['before']) + 1
+            print(f'Round {number}…', file=sys.stderr)
+            for name, metrics in each([*variants][i % 3:] + [*variants][:i % 3], f'benchmark round {number}').items():
                 rows[name].append(metrics)
         return {metric: compare(metric, *([row[metric] for row in rows[name]] for name in variants)) for metric in TOLERANCE}
 
-    each(variants)  # Compiles everything. Not counted.
+    each(variants, 'the benchmark warmup')  # Compiles everything. Not counted.
     metrics = collect()
     verdicts = {m['verdict'] for m in metrics.values()}
     if 'inconclusive' in verdicts and 'slower' not in verdicts:

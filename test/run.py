@@ -162,6 +162,7 @@ def start(d, check):
 
 @group
 def bench(d, check):
+    check(1, ['Threw an error', 'warmup', 'cleanup failed'], EXTENSIONS / 'quit-error.ts', '--bench', 'normal', findings=1)
     check(1, 'Reply got worse', EXTENSIONS / 'provider-slow.ts', '--bench', 'normal', '--pairs', '3')
     check(2, 'Bash commands worked', EXTENSIONS / 'clean.ts', '--against', EXTENSIONS / 'block.ts', '--bench', 'normal', '--pairs', '3')
 

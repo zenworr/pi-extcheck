@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from host import check, verdicts
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'sandbox'))
 from screen import Screen
-from host.bench import compare
+from host.bench import check_round, compare
 from host.findings import Report, Sources, Stop, new_errors, trouble
 from host.runner import Runner, Session
 from host.scenario_rules import Findings, count_work, prove
@@ -483,6 +483,27 @@ class ScenarioRules(unittest.TestCase):
 
 
 class Benchmark(unittest.TestCase):
+    def test_errors(self):
+        runs = dict(before=result(), control=result(), extension=result())
+        def stopped():
+            with self.assertRaises(Stop) as caught:
+                check_round(runs, target(), target('old'), 'benchmark round 2')
+            return caught.exception.args
+
+        runs['control']['errors'] = ['/x/old/a.ts: known']
+        with self.assertRaisesRegex(CheckFailed, 'plain Pi.*known'):
+            check_round(runs, target(), None, 'benchmark round 2')
+        self.assertEqual(stopped()[0], 'unclear')
+        runs['extension']['errors'] = ['/x/new/a.ts: known']
+        level, title, detail = stopped()
+        self.assertEqual((level, detail), ('unclear', 'a.ts: known'))
+        self.assertIn('old version', title)
+        runs['before']['errors'] = ['/x/old/a.ts: another']
+        runs['extension']['errors'] += ['/x/new/a.ts: another', '/x/new/a.ts: new']
+        level, title, detail = stopped()
+        self.assertEqual((level, detail), ('fail', 'a.ts: new'))
+        self.assertIn('round 2', title)
+
     def test_verdicts(self):
         verdict = lambda *rows: compare('reply', *rows)['verdict']
         self.assertEqual(verdict([100] * 6, [101] * 6, [100] * 6), 'ok')

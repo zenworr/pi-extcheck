@@ -137,6 +137,8 @@ Tips: grow the content through real tool calls. Let every sample do the same wor
 
 `--bench normal`, `big` (583 MB) or `huge` (4.1 GB, needs 8 GB of free memory) measures startup, typing, replies, tools, CPU time and memory. Every round also runs the comparison twice, to show how much identical runs differ. It reports a slowdown only if the rounds agree and the difference is larger than that noise. If the noise is too high to tell, it runs more rounds once and then says so.
 
+An exception stops the benchmark, even during warmup. A new error fails the check. If the old version (`--against`) throws and there are no new errors, the comparison is inconclusive, not a pass.
+
 ## What a clean result doesn't mean
 
 - **The standard check lists commands, tools and events it did not exercise.** It runs Bash, including a replacement provided by the extension. Scenarios run automatically unless marked `slow` and can invoke other commands and tools.
