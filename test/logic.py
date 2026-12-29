@@ -551,6 +551,8 @@ class Benchmark(unittest.TestCase):
         level, title, detail = stopped()
         self.assertEqual((level, detail), ('fail', 'a.ts: new'))
         self.assertIn('round 2', title)
+        runs['extension']['exhausted'] = True
+        self.assertEqual(stopped()[0], 'unclear', 'do not blame an extension for running out of memory')
 
     def test_verdicts(self):
         verdict = lambda *rows: compare('reply', *rows)['verdict']

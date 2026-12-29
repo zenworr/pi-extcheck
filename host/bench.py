@@ -31,6 +31,9 @@ def compare(metric, before, control, extension):
 
 def check_round(runs, target, against, when):
     """An exception in either reference invalidates the timings, but isn't a new error."""
+    for run in runs.values():
+        if run['exhausted']:  # Under memory pressure even ordinary operations can throw.
+            stop_if(trouble(run, when))
     sources = Sources(target, against)
     role = 'the old version' if against else 'plain Pi'
     references = [trouble(runs[name], when, role) for name in ('before', 'control')]
