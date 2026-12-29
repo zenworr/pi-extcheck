@@ -41,5 +41,8 @@ export default {
       await box;
     });
   },
-  limits: { "first look": { ms: 1000, why: "It is a test" } },
+  limits: {
+    "first look": { ms: 1000, worstMs: 500, why: "Opening a small box should not freeze Pi" },
+    typing: { worstMs: 500, why: "The editor should stay responsive while the box is open" },
+  },
 } satisfies Scenario;

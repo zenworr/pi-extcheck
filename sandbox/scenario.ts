@@ -1,7 +1,7 @@
 // Runs one scenario inside Pi. The driver presses the keys, watches the screen and keeps the time.
 import path from "node:path";
 import { encodeKey } from "./keys.ts";
-import { createMeasurements, pattern } from "./measurements.ts";
+import { createMeasurements, pattern, type ProofOptions } from "./measurements.ts";
 import { createModel } from "./model.ts";
 import type { Host } from "./probe.ts";
 import { followPrompts } from "./prompts.ts";
@@ -62,7 +62,7 @@ function pendingOperations(problem: (text: string) => void) {
   return { track, unfinished: () => [...new Set(pending.values())] };
 }
 
-export function scenarioScript(scenario: Scenario, spec: { size: number; project: string; swallowKeys?: string; slowFrames: Record<string, number> }, host: Host): Script {
+export function scenarioScript(scenario: Scenario, spec: { size: number; project: string } & ProofOptions, host: Host): Script {
   const driver = driverRequests(host.send), stopped = Promise.withResolvers<void>();
   let valid = true, keysMissed = false, checked = false;
   const problem = (text: string) => { valid = false; host.problem(text.slice(0, 1500)); };

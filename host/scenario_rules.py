@@ -1,6 +1,6 @@
 """What a scenario's runs show, apart from times: work that was counted, and whether it notices breakage."""
 from . import verdicts
-from .findings import HISTORY, NOTICEABLE_MS, Stop, about, added_passes, cost_in_huge_session, history, merge, passes_of, reads_file
+from .findings import HISTORY, NOTICEABLE_MS, Stop, about, added_passes, cost_in_huge_session, history, merge, new_errors, passes_of, reads_file, stop_if, trouble
 
 FEW_ENTRIES = 2000  # From a shorter session, an estimate would mean nothing.
 
@@ -140,6 +140,25 @@ def prove(runner, table):
                 expect(f'redraws are slower in "{name}"', any(v.rule == rule and v.level == 'fail' for v in found))
         except Stop as stop:  # The extension isn't to blame for what was broken here on purpose.
             runner.findings.add('unclear', 'The test with slower redraws did not work', *stop.args[1:])
+    # Test explicit freeze limits independently of sustained redraw delays. Only the last size has this budget.
+    # Leave room for the event-loop clock's 5 ms sampling interval.
+    freezes = {name: limits[name]['worstMs'] + 20 for name in table if 'worstMs' in limits.get(name, {})}
+    if freezes:
+        try:
+            result = runner.run(runner.last, [runner.versions['new']], freezeOnce=freezes)
+            stop_if(trouble(result, 'the freeze test'))
+            if errors := new_errors(runner.sources, result['errors'], runner.known_errors.get(runner.last, ())):
+                raise Stop('unclear', 'Pi logged errors during the freeze test', *errors[:3])
+            runner.require_same_measurements(result['windows'])
+            for name in freezes:
+                window = result['windows'][name]
+                measured = verdicts.Measurement(window['kind'])
+                measured.add('new', 0, window)
+                found = verdicts.judge(name, measured, runner.scenario.sizes[-1:], limits[name])
+                caught = any(v.rule == 'worstMs' and v.level == 'fail' for v in found)
+                expect(f'one freeze exceeds worstMs in "{name}"', window.get('freezeInjected') and caught)
+        except Stop as stop:
+            runner.findings.add('unclear', 'The test with a single freeze did not work', *stop.args[1:])
     if missed:
         runner.findings.add('unclear', 'The scenario does not notice when it is broken', *(f'Not noticed: {what}' for what in missed))
     if noticed:

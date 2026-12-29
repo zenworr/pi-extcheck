@@ -313,7 +313,8 @@ def flows(d, check):
         player(check, name)(0, '', place)
     player(check, 'beside')(0, '', place, '--with', beside)
     player(check, 'beside')(2, 'Allow it with --with', place)
-    player(check, 'terminal')(0, 'the extension is missing', place, '--prove')
+    player(check, 'terminal')(0, ['the extension is missing', 'redraws are slower', r'one freeze exceeds worstMs in \"first look\"',
+                                  r'one freeze exceeds worstMs in \"typing\"'], place, '--prove')
 
 
 @group

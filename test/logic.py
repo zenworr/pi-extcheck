@@ -400,6 +400,48 @@ class ScenarioRules(unittest.TestCase):
         prove(runner, runner.measure(3, {}))
         return {item['level']: item['details'] for item in runner.report.items}
 
+    def test_prove_freeze(self):
+        injections = []
+        def answer(side, index, options):
+            run = played(None, None, 'step', [2] * 5)
+            if not side:
+                return dict(run, failed='nothing there')
+            if index == 1:
+                run['errors'] = [f'/x/{side}/known.ts: old error']
+            if 'freezeOnce' in options:
+                injections.append((side, index, options['freezeOnce']))
+                run['windows']['x'].update(freezeInjected=True, work=dict(freeze=options['freezeOnce']['x']))
+            return run
+        runner = FakeRunner(answer, old=True)
+        runner.play_sizes('old', count=True)
+        table = runner.measure(3, {})
+        prove(runner, table)
+        self.assertEqual(injections, [], 'no proof for the default limit')
+        runner.scenario.limits['x'] = dict(worstMs=700, why='stay responsive')
+        prove(runner, table)
+        self.assertEqual(len(injections), 1)
+        side, index, budgets = injections[0]
+        self.assertEqual((side, index), ('new', 1))
+        self.assertGreater(budgets['x'], 700)
+        self.assertEqual(runner.report.exit_code(), 0, 'errors shared with the old version are not new')
+        self.assertIn('one freeze exceeds worstMs', runner.report.items[-1]['details'][0])
+        self.assertEqual(table['x'].worst('new', 1), [0, 0, 0], 'normal rounds stay untouched')
+
+    def test_prove_freeze_needs_the_right_failure(self):
+        for broken in (dict(failed='timeout'), dict(errors=['oops']), dict(windows={}),
+                       dict(windows=dict(x={**window(kind='step'), 'work': dict(freeze=1000)})),
+                       dict(windows=dict(x={**window(kind='step', samples=[1000]), 'freezeInjected': True}))):
+            def answer(side, index, options):
+                run = played(None, None, 'step')
+                if 'freezeOnce' in options:
+                    run.update(broken)
+                return run if side else dict(run, failed='nothing there')
+            runner = FakeRunner(answer)
+            runner.scenario.limits['x'] = dict(ms=100, worstMs=500, why='both matter')
+            prove(runner, runner.measure(3, {}))
+            self.assertEqual(runner.report.exit_code(), 2, broken)
+            self.assertNotIn('one freeze exceeds worstMs', str([item for item in runner.report.items if item['level'] == 'note']))
+
     def test_prove(self):
         def attentive(side, index, options):
             if options.get('swallowKeys'):

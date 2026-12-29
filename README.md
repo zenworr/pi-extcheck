@@ -92,7 +92,8 @@ export default {
 - **`worstMs` checks for repeated freezes.** It compares each round's longest block at the large (or only) size with a budget of 500 ms by default. At least five sixths of the rounds must agree, and the median must be clear of the limit after accounting for noise. The table shows the single longest block. A peak of 1,347 ms can pass a 1,000 ms budget if only one of six rounds went over and the rest were consistently below it.
 - **The terminal driver times key presses outside Pi**, so a frozen Pi can't stop its clock. Counting and timing are separate runs.
 - **Sending input alone isn’t a test.** Check an outcome with `t.check`, `t.sees`, `t.gone`, `t.output`, `t.press` with `shows` or `gone`, an explicit prompt ending, or `t.settle`. A measurement also counts. A failed tool call, a reply that ends in an error, a missing screen, a failed `t.check`, an operation still pending when `run` returns or a limit without a measurement makes the result inconclusive. A crash or hang is a problem.
-- **`--prove` breaks things on purpose.** It removes the whole target package, not individual features. It also swallows measured keys and slows down redraws where applicable. If the scenario doesn't notice, it measures something else. To check a specific fix, run the same scenario on a version with the bug and on the fixed version. Use `--scenarios DIR` if the old version doesn't have the scenario.
+- **`--prove` breaks things on purpose.** It removes the whole target package, not individual features, and swallows measured keys. For typing and screen-checked key presses, it slows redraws to test `growthMs` with two sizes or an explicit `ms` limit with one size. To check a specific fix, use `--scenarios DIR` to run the same scenario on a version with the bug and on the fix.
+- **An explicit `worstMs` gets a separate proof.** In one extra run at the large (or only) size, `--prove` freezes Pi once during each measurement with that limit. The `worstMs` rule itself must catch the freeze. A slow average or a timeout doesn't count. The default 500 ms limit still applies in normal runs but doesn't trigger this extra run.
 - **The general checks also apply**: passes over the history, errors, and redraws that go on afterwards. `accept` can excuse a known cost with a reason. It stays in the report, and `npm:` packages can't excuse themselves.
 
 ### What a scenario can do
@@ -141,6 +142,7 @@ Tips: grow the content through real tool calls. Let every sample do the same wor
 - **The standard check lists commands, tools and events it did not exercise.** It runs Bash, including a replacement provided by the extension. Scenarios run automatically unless marked `slow` and can invoke other commands and tools.
 - **The standard check doesn't judge whether the extension does its job**, only what it costs. A scenario can check that. Neither says anything about security.
 - **It tests the extension alone.** It doesn't cover your other extensions, compaction, or anything you have to open or start first, such as viewers and a load of 1,000 agents. Write a scenario for those.
+- **File counters run on Pi's main JavaScript thread.** They don't see reads made inside worker threads or child processes. The whole-session read check tracks the open session file, not other sessions in an archive. A scenario can still time how long it takes for the results to appear.
 
 ## Safety
 
