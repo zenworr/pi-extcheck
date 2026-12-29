@@ -137,6 +137,16 @@ Each size is checked against the same size of the old version for history passes
 
 Tips: grow the content through real tool calls. Let every sample do the same work, for example with a reply you continue yourself (`t.stream`, `t.delta`) instead of one that streams on its own. Mark heavy scenarios `slow`, so that they only run when named.
 
+### Comparing noisy scenarios
+
+Use `--pairs 9` or more to make this possible. The default three pairs (six on retry) and `slow` scenarios (at most three) keep the original rules.
+
+`--against` pairs the new and old observations from each round. The allowance is the larger of 2 units and 20% of the old median. A comparison that is still inconclusive **after the automatic retry**, with at least 18 pairs in total, gets one more check using those same observations. It asks whether there is enough evidence about the median change, not whether individual runs have stopped varying. It does not change absolute limits, growth, freezes, `--bench`, the number of retries or any verdict the original rule could decide.
+
+The report shows a nominal 95% interval for the median paired change using binomial ranks (for example, the 12th and 25th sorted changes out of 36). To pass, the entire interval must be below the allowance even using a lower bound for the old median. More than one sixth of pairs exceeding twice the measured allowance prevents a new pass. To fail, the lower bound must exceed the allowance even using an upper bound for the old median, with stricter ranks for multiple comparisons in the scenario. The two launch orders and the two time halves must agree with the decision. Otherwise it stays inconclusive.
+
+These intervals assume independent pairs with a common median. They aren't a guarantee about a whole suite or about individual pauses. Keep a `worstMs` budget for freezes. With 18 or more pairs, `--json` includes `runs[].typicals` in round order for non-typing comparisons; typing already reports the edit and scroll medians in `edits`.
+
 ## Benchmarks
 
 `--bench normal`, `big` (583 MB) or `huge` (4.1 GB, needs 8 GB of free memory) measures startup, typing, replies, tools, CPU time and memory. Every round also runs the comparison twice, to show how much identical runs differ. It reports a slowdown only if the rounds agree and the difference is larger than that noise. If the noise is too high to tell, it runs more rounds once and then says so.

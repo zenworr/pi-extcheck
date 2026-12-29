@@ -129,5 +129,10 @@ class Runner:
                         table.setdefault(name, verdicts.Measurement(window['kind'])).add(side, i, window)
         return table
 
-    def judge(self, table):
-        return [v for name, measured in table.items() for v in verdicts.judge(name, measured, self.scenario.sizes, self.scenario.limits.get(name, {}))]
+    def judge(self, table, retried=False):
+        # Only the final look can use a median interval. Count the whole family, not just the noisy comparisons.
+        sizes, limits = self.scenario.sizes, self.scenario.limits
+        comparisons = 0
+        if retried and 'old' in self.versions:
+            comparisons = len(sizes) * sum(1 + m.scrolling for m in table.values())
+        return [v for name, m in table.items() for v in verdicts.judge(name, m, sizes, limits.get(name, {}), comparisons)]

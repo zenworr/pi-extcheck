@@ -126,11 +126,10 @@ def play(sandbox, scenario, target, against, report, rounds, proving, trusted):
         count_work(runner)
         for name in set(scenario.limits) - set(runner.kinds):
             findings.add('unclear', f'There is a limit for "{name}", which was not measured')
-        table = {}
+        table, found = {}, []
         if runner.kinds:  # Otherwise it only checks what happens, and that is known by now.
             log('measuring')
-            table = measure(runner, rounds)
-        found = runner.judge(table)
+            table, found = measure(runner, rounds)
         for v in found:
             if v.level != 'ok':
                 findings.add(v.level, v.title, v.detail)
@@ -145,9 +144,12 @@ def play(sandbox, scenario, target, against, report, rounds, proving, trusted):
         return None
 
     def summary(m, side, i):
-        run = dict(version=side, size=scenario.sizes[i], typical=statistics.median(m.typical(side, i)), worst=max(m.worst(side, i)))
+        values = m.typical(side, i)
+        run = dict(version=side, size=scenario.sizes[i], typical=statistics.median(values), worst=max(m.worst(side, i)))
         if m.kind == 'typing':
             run['edits'] = m.edits[side, i]
+        elif against and len(values) >= verdicts.MIN_PAIRS:
+            run['typicals'] = values  # Reproduce paired comparisons, including the old-version allowance.
         return run
 
     return dict(grows=scenario.grows, rounds=max((len(m.typical('new', 0)) for m in table.values()), default=0),
@@ -158,6 +160,8 @@ def measure(runner, rounds):
     """A single round can be bad luck, and noise can hide the answer. More rounds settle most of it."""
     slow = runner.scenario.slow
     table = runner.measure(1 if slow else rounds, {})
-    if any(v.level == 'unclear' or v.level == 'fail' and slow for v in runner.judge(table)):
+    found = runner.judge(table)
+    if any(v.level == 'unclear' or v.level == 'fail' and slow for v in found):
         runner.measure(2 if slow else rounds, table)
-    return table
+        found = runner.judge(table, retried=True)
+    return table, found

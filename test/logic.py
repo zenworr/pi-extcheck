@@ -250,6 +250,37 @@ class ScenarioVerdicts(unittest.TestCase):
         self.assertEqual(self.levels([1] * 3, [500] * 3, old=[20] * 3, kind='value'), {'against': 'fail'})
         self.assertEqual(self.levels([1] * 6, [14, 7] * 3, old=[6] * 6, kind='value'), {}, 'only noise')
 
+    def test_paired_median_after_retry(self):
+        # One-based ranks 12 and 25 cover 97.1% at n=36. Ranks 13 and 24 cover only 93.5%.
+        self.assertEqual([verdicts.median_rank(n, 40) for n in (18, 24, 36, 72)], [5, 7, 12, 28])
+        def compare(deltas, comparisons=1, old=None):
+            old = old or [6] * len(deltas)
+            new = [a + d for a, d in zip(old, deltas, strict=True)]
+            return verdicts.against_old('paint', new, old, ' ms', 35, comparisons)
+
+        noise = [0, 3, -1, 0] * 9
+        self.assertEqual(compare(noise, 0).level, 'unclear', 'first look still asks for more rounds')
+        self.assertEqual(compare(noise[:17]).level, 'unclear', 'short comparisons use the existing rule')
+        self.assertEqual(compare(noise[:17] + [0]).level, 'ok')
+        within = compare(noise)
+        self.assertEqual(within.level, 'ok')
+        self.assertIn('9/36 over 2 ms', within.note)
+        self.assertIn('peak change +3 ms', within.note)
+        delayed = [5, 6, 0, 7] * 9
+        self.assertEqual(compare(delayed, 0).level, 'unclear')
+        self.assertEqual(compare(delayed, 6).level, 'fail')
+        self.assertEqual(compare(delayed, 28).level, 'unclear', 'adjust for all comparisons, not just the noisy ones')
+        self.assertEqual(compare([6] * 36, 28).level, 'fail', 'a pre-existing failure is final')
+        for changes, reason in (([0, 8, 0, 0] * 9, 'spikes'), ([0] * 25 + [3] * 11, 'time halves'),
+                                ([1, 3] * 10 + [0] * 16, 'launch orders'), ([1, 2, -1, 3] * 9, 'separation')):
+            v = compare(changes)
+            self.assertEqual(v.level, 'unclear')
+            self.assertIn(reason, v.detail)
+            self.assertIn('Change (new − old) per round', v.detail)
+        # A noisy old version can inflate or deflate the 20% allowance.
+        self.assertEqual(compare([3, 5, 3, 3] * 9, old=[10] * 18 + [30] * 18).level, 'unclear')
+        self.assertEqual(compare(delayed, old=[6] * 24 + [40] * 12).level, 'unclear')
+
     def test_scrolling_counts_too(self):
         m = verdicts.Measurement('typing')
         m.add('new', 0, dict(samples=[1, 1, 1], scrolls=[90, 95]))
@@ -424,6 +455,34 @@ class ScenarioRules(unittest.TestCase):
         runs = result['measured']['x']['runs']
         self.assertEqual([r['dominant'] for r in runs[1]['edits']], ['scroll', 'tie', 'edit'] * 2)
         self.assertEqual([r['dominant'] for r in runs[3]['edits']], ['edit'] * 6)
+
+    def test_long_comparison_only_resolves_after_the_retry(self):
+        def run(kind, changes, limit):
+            def answer(side, index, options):
+                delta = next(changes) if index and side == 'new' and not options.get('count') else 0
+                return played(None, None, kind, [6 + delta])
+            runner = FakeRunner(answer, old=True)
+            runner.scenario.limits['x'] = limit
+            with patch('host.scenarios.Runner', return_value=runner), redirect_stderr(StringIO()):
+                result = play(None, runner.scenario, target(), target('old'), runner.report, 18, False, True)
+            return runner.report, result
+
+        changes = [0, 3, -1, 0] * 9
+        report, result = run('step', iter(changes), {})
+        self.assertEqual(result['rounds'], 36)
+        self.assertEqual(report.exit_code(), 0)
+        self.assertIn('within the allowance', report.items[0]['title'])
+        self.assertEqual(result['measured']['x']['runs'][1]['typicals'], [6 + d for d in changes])
+        # The same scatter still invalidates an absolute limit. It must not be rescued by the paired check.
+        report, _ = run('step', iter(changes), dict(ms=8, why='responsive'))
+        self.assertEqual(report.exit_code(), 2)
+        self.assertIn('Typical time per round', str(report.items))
+        # An informational value still does not become a new failure on a retry for something else.
+        m = verdicts.Measurement('value')
+        for delta in [5, 6, 0, 7] * 9:
+            m.add('new', 0, dict(samples=[6 + delta]))
+            m.add('old', 0, dict(samples=[6]))
+        self.assertEqual(verdicts.judge('optional', m, [1], {}, comparisons=1), [])
 
     def test_passing_peak_is_explained_after_the_extra_rounds(self):
         blocks = iter([1347, 100, 100, 100, 100, 100])

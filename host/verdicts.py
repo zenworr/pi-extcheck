@@ -1,7 +1,8 @@
 """Judges the times a scenario measured. Pure calculations."""
-import statistics
+import math, statistics
 from dataclasses import dataclass, field
 
+MIN_PAIRS = 18  # For an additional comparison after the one automatic retry.
 GROWTH_MS, BLOCKED_MS = 16, 500  # One frame, and a pause everybody notices
 LIMITS = {'value': ('max',), 'other': ('growthMs', 'ms', 'worstMs')}
 
@@ -31,6 +32,10 @@ class Measurement:
                 initialMedian=statistics.median(initial), initialPeak=max(initial),
                 correctionMedian=statistics.median(correction) if correction else None, correctionPeak=max(correction, default=None),
                 firstScroll=scrolls[0] if scrolls else None, scrollPeak=max(scrolls, default=None)))
+
+    @property
+    def scrolling(self):
+        return any(r['scrollCount'] for rows in self.edits.values() for r in rows)
 
     def typical(self, side, index):
         return [typical for typical, _ in self.runs[side, index]]
@@ -74,7 +79,7 @@ def per_round(metric, values, unit):
     return f'\n{metric} per round{suffix}: ' + ', '.join(f'{v:g}' for v in values)
 
 
-def judge(name, measured, sizes, limit):
+def judge(name, measured, sizes, limit, comparisons=0):
     """All verdicts on one measurement."""
     is_value = measured.kind == 'value'
     unit = '' if is_value else ' ms'
@@ -113,15 +118,16 @@ def judge(name, measured, sizes, limit):
                 if 'ms' in limit:
                     test(label, 'ms', typical, limit['ms'], 'is too slow', f'{statistics.median(typical):.1f} ms', size)
             if ('old', i) in rounds:
-                compared = against_old(label, typical, rounds['old', i], unit, size)
-                if compared.level != 'unclear' or not is_value or 'max' in limit:  # Numbers without a limit may be noisy.
+                optional = is_value and 'max' not in limit
+                compared = against_old(label, typical, rounds['old', i], unit, size, 0 if optional else comparisons)
+                if compared.level != 'unclear' or not optional:  # Numbers without a limit may be noisy.
                     found.append(compared)
 
     meant = LIMITS['value' if is_value else 'other']
     for key in sorted(set(limit) - {'why', *meant}):
         found.append(Verdict(key, 'unclear', f'{key} says nothing about "{name}"', f'It can have {", ".join(meant)}.'))
-    counts = {key: [r['scrollCount'] for r in rows] for key, rows in measured.edits.items()}
-    if any(any(ns) for ns in counts.values()):
+    if measured.scrolling:
+        counts = {key: [r['scrollCount'] for r in rows] for key, rows in measured.edits.items()}
         check(f'"{name}" (editing)', {key: [r['editMedian'] for r in rows] for key, rows in measured.edits.items()})
         scrolls = {}
         for (side, i), ns in counts.items():
@@ -143,14 +149,66 @@ def judge(name, measured, sizes, limit):
     return found
 
 
-def against_old(label, new, old, unit, size):
+def allowance(before):
+    return max(2, .2 * before)
+
+
+def median_rank(n, denominator):
+    """Largest one-based rank k with P(Binomial(n, 1/2) < k) <= 1/denominator. Zero means no finite bound."""
+    mass, total = 0, 1 << n
+    for k in range(n // 2 + 1):
+        mass += math.comb(n, k)
+        if mass * denominator > total:
+            return k
+
+
+def paired_median(change, old, comparisons, unit):
+    """Resolve only a still-unclear comparison. Scatter across runs need not shrink as evidence accumulates."""
+    n = len(change)
+    deltas, baseline = sorted(change), sorted(old)
+    rank = median_rank(n, 40)  # MIN_PAIRS guarantees a finite interval.
+    low, high = deltas[rank - 1], deltas[-rank]
+    budget = allowance(statistics.median(old))
+    detail = (f'{n} pairs: median change {statistics.median(change):+.4g}, nominal 95% interval [{low:+.4g}, {high:+.4g}]{unit}; '
+              f'{sum(x > budget for x in change)}/{n} over {budget:.4g}{unit}, peak change {max(change):+.4g}{unit}')
+
+    # Bound the old median too: a high estimate increases the apparent allowance. For a new failure,
+    # split a 2.5% error budget over both one-sided bounds and all comparisons in this scenario.
+    fail_rank = median_rank(n, 80 * comparisons)
+    if high < allowance(baseline[rank - 1]):
+        if sum(x > 2 * budget for x in change) > n // 6:
+            return None, detail + '; repeated spikes above twice the allowance'
+        worse = False
+    elif fail_rank and deltas[fail_rank - 1] > allowance(baseline[-fail_rank]):
+        worse = True
+        detail += f'; adjusted lower bound {deltas[fail_rank - 1]:+.4g} > {allowance(baseline[-fail_rank]):.4g}{unit}'
+    else:
+        return None, detail + '; insufficient separation from the allowance'
+
+    # Check drift and order effects without regrouping or dropping pairs.
+    for group in (slice(None, None, 2), slice(1, None, 2), slice(n // 2), slice(n // 2, None)):
+        gap = statistics.median(change[group]) - allowance(statistics.median(old[group]))
+        if gap == 0 or (gap > 0) != worse:
+            return None, detail + '; launch orders or time halves disagree'
+    return worse, detail
+
+
+def against_old(label, new, old, unit, size, comparisons=0):
     before = statistics.median(old)
-    change, allowed = differences(new, old), max(2, .2 * before)
+    change, allowed = differences(new, old), allowance(before)
     detail = f'{before:,.1f} → {statistics.median(new):,.1f}{unit} at size {size:,}'
     worse = over(change, allowed)
+    if worse is None and over([-c for c in change], allowed):
+        worse = False  # Clear improvement.
+    note = ''
+    if worse is None and comparisons and len(change) >= MIN_PAIRS:
+        worse, evidence = paired_median(change, old, comparisons, unit)
+        detail += '\n' + evidence
+        if worse is False:
+            note = f'{label} within the allowance at size {size:,} after retry. {evidence}'
     if worse:
         return Verdict('against', 'fail', f'{label} is {"slower" if unit else "higher"} than in the old version', detail)
-    if worse is None and not over([-c for c in change], allowed):
+    if worse is None:
         detail += per_round('Change (new − old)', change, unit)
         return Verdict('against', 'unclear', f'{label} varied too much to compare with the old version', detail)
-    return Verdict('against', 'ok', f'{label} is no worse than in the old version', detail)
+    return Verdict('against', 'ok', f'{label} is no worse than in the old version', detail, note)
