@@ -10,13 +10,16 @@ LIMITS = {'value': ('max',), 'other': ('growthMs', 'ms', 'worstMs')}
 @dataclass
 class Measurement:
     """One thing a scenario measured, in all rounds."""
-    kind: str  # key: timed key presses. typing. step: anything else. value: a number of the scenario
+    kind: str  # key: timed key presses. typing. step: PTY step. sdk: externally timed action. value: a number of the scenario
     runs: dict = field(default_factory=dict)  # {(side, size index): [(typical, worst) of each round]}
     has_keys: bool = False  # Whole steps can include screen-checked presses too.
     edits: dict = field(default_factory=dict)  # Typing medians and sample counts by (side, size index).
+    lateness: dict = field(default_factory=dict)  # Peak scheduler lateness, not worker latency.
 
     def add(self, side, index, window):
-        self.has_keys |= self.kind == 'key' or self.kind == 'step' and bool(window.get('longest'))
+        if self.kind == 'sdk' and window.get('lateness'):
+            self.lateness[side, index] = max(self.lateness.get((side, index), 0), max(window['lateness']))
+        self.has_keys |= self.kind == 'key' or window.get('hasKeys', False)
         samples, scrolls = window['samples'], window.get('scrolls', [])
         median = statistics.median(samples)
         scroll = statistics.median(scrolls) if scrolls else None
@@ -81,7 +84,7 @@ def per_round(metric, values, unit):
 
 def judge(name, measured, sizes, limit, comparisons=0):
     """All verdicts on one measurement."""
-    is_value = measured.kind == 'value'
+    is_value, sdk = measured.kind == 'value', measured.kind == 'sdk'
     unit = '' if is_value else ' ms'
     found = []
 
@@ -97,7 +100,7 @@ def judge(name, measured, sizes, limit, comparisons=0):
             detail += f' at size {size:,}'
         detail = f'{detail}; the limit is {budget:,.10g}{unit}{reason}'
         if exceeded is None:
-            metric = {'ms': 'Typical time', 'worstMs': 'Longest block', 'growthMs': 'Growth (large − small)', 'max': 'Value'}[rule]
+            metric = {'ms': 'Typical time', 'worstMs': 'Peak' if sdk else 'Longest block', 'growthMs': 'Growth (large − small)', 'max': 'Value'}[rule]
             detail += per_round(metric, values, unit)
         found.append(Verdict(rule, level, f'{label} {title}' if exceeded is not None else f'{label} varied too much to judge', detail, note))
 
@@ -111,7 +114,7 @@ def judge(name, measured, sizes, limit, comparisons=0):
                 if 'max' in limit:
                     test(label, 'max', typical, limit['max'], 'is too high', f'{statistics.median(typical):,.10g}', size)
             else:
-                if i and ('new', 0) in rounds:
+                if i and ('new', 0) in rounds and (not sdk or 'growthMs' in limit):
                     growth = differences(typical, rounds['new', 0])
                     test(label, 'growthMs', growth, limit.get('growthMs', GROWTH_MS), 'gets slower as it grows',
                          f'{statistics.median(growth):+.1f} ms from size {sizes[0]:,} to {size:,}')
@@ -142,10 +145,11 @@ def judge(name, measured, sizes, limit, comparisons=0):
         check(f'"{name}" (scrolling)', scrolls)
     else:
         check(f'"{name}"', {key: measured.typical(*key) for key in measured.runs})
-    if not is_value:
+    if not is_value and (not sdk or 'worstMs' in limit):
         for i, size in enumerate(sizes):
             worst = measured.worst('new', i)
-            test(f'"{name}"', 'worstMs', worst, limit.get('worstMs', BLOCKED_MS), 'blocks Pi', f'for up to {max(worst):.0f} ms', size)
+            test(f'"{name}"', 'worstMs', worst, limit.get('worstMs', BLOCKED_MS), 'exceeds the peak budget' if sdk else 'blocks Pi',
+                 f'peak {max(worst):.1f} ms' if sdk else f'for up to {max(worst):.0f} ms', size)
     return found
 
 

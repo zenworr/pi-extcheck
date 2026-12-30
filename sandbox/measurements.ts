@@ -54,7 +54,7 @@ export function createMeasurements(host: Host, spec: ProofOptions, ask: Ask, pro
           samples.push(clock === "keys" ? presses.reduce((a, b) => a + b) : performance.now() - from);
           longest.push(...presses);
         }
-        return { kind: clock === "keys" ? "key" : "step", samples, longest, freezeInjected };
+        return { kind: clock === "keys" ? "key" : "step", hasKeys: longest.length > 0, samples, longest, freezeInjected };
       });
     },
     async typing(name, work, { scroll } = {}) {

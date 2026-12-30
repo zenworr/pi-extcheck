@@ -14,8 +14,8 @@ from .target import CheckFailed, exposes_home, find_extension
 DEFAULT_ENTRIES = 2000
 
 
-def discover(target, given=None):
-    """The scenarios of an extension: extcheck/NAME.ts beside its package.json. A link must not decide what the sandbox shows."""
+def discover(target, given=None, driver='pty'):
+    """Find extcheck/NAME.ts or extcheck/sdk/NAME.ts. A link must not decide what the sandbox shows."""
     if given:
         place = Path(given).expanduser().resolve()
         if not place.is_dir():
@@ -23,7 +23,11 @@ def discover(target, given=None):
         if exposes_home(place) or (place / 'auth.json').exists():
             raise CheckFailed(f'{place} would show the sandbox too much. Put the scenarios in their own directory.')
     else:
-        place = next((r / 'extcheck' for r in target.roots if (r / 'extcheck').is_dir() and not (r / 'extcheck').is_symlink()), None)
+        places = (r / 'extcheck' for r in target.roots)
+        places = (p for p in places if p.is_dir() and not p.is_symlink())
+        if driver == 'sdk':
+            places = (p / 'sdk' for p in places if (p / 'sdk').is_dir() and not (p / 'sdk').is_symlink())
+        place = next(places, None)
     return {p.stem: p for p in sorted(place.glob('*.ts')) if not p.name.endswith('.d.ts') and not p.is_symlink()} if place else {}
 
 
@@ -143,9 +147,15 @@ def play(sandbox, scenario, target, against, report, rounds, proving, trusted):
         findings.add(*stop.args)
         return None
 
-    def summary(m, side, i):
+    return summary(scenario, table, against)
+
+
+def summary(scenario, table, against):
+    def run_summary(m, side, i):
         values = m.typical(side, i)
         run = dict(version=side, size=scenario.sizes[i], typical=statistics.median(values), worst=max(m.worst(side, i)))
+        if m.kind == 'sdk':
+            run['schedulerLatenessMs'] = m.lateness[side, i]
         if m.kind == 'typing':
             run['edits'] = m.edits[side, i]
         elif against and len(values) >= verdicts.MIN_PAIRS:
@@ -153,7 +163,7 @@ def play(sandbox, scenario, target, against, report, rounds, proving, trusted):
         return run
 
     return dict(grows=scenario.grows, rounds=max((len(m.typical('new', 0)) for m in table.values()), default=0),
-                measured={name: dict(kind=m.kind, runs=[summary(m, side, i) for side, i in m.runs]) for name, m in table.items()})
+                measured={name: dict(kind=m.kind, runs=[run_summary(m, side, i) for side, i in m.runs]) for name, m in table.items()})
 
 
 def measure(runner, rounds):

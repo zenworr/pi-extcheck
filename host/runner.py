@@ -41,7 +41,30 @@ class Session:
         return Session(file, length, entries, original)
 
 
-class Runner:
+class Rounds:
+    """Both drivers play the same paired rounds. Each supplies its own play_sizes."""
+
+    def measure(self, rounds, table, sides=None, **slow):
+        """Adds rounds to a table of measurements. Every other one runs backwards, so that drift cancels out."""
+        start = len(next(iter(table.values())).runs['new', 0]) if table else 0
+        for r in range(start, start + rounds):
+            for side in list(sides or self.versions)[::-1 if r % 2 else 1]:
+                results = self.play_sizes(side, **slow)
+                for i, result in enumerate(results):
+                    for name, window in result['windows'].items():
+                        table.setdefault(name, verdicts.Measurement(window['kind'])).add(side, i, window)
+        return table
+
+    def judge(self, table, retried=False):
+        # Only the final look can use a median interval. Count the whole family, not just the noisy comparisons.
+        sizes, limits = self.scenario.sizes, self.scenario.limits
+        comparisons = 0
+        if retried and 'old' in self.versions:
+            comparisons = len(sizes) * sum(1 + m.scrolling for m in table.values())
+        return [v for name, m in table.items() for v in verdicts.judge(name, m, sizes, limits.get(name, {}), comparisons)]
+
+
+class Runner(Rounds):
     def __init__(self, sandbox, scenario, target, against, findings):
         self.sandbox, self.scenario, self.findings = sandbox, scenario, findings
         self.versions = {'new': target, **({'old': against} if against else {})}
@@ -117,22 +140,3 @@ class Runner:
         self.kinds = kinds if self.kinds is None else self.kinds
         if different := set(self.kinds.items()) ^ set(kinds.items()) or set(windows) - set(kinds):
             raise Stop('unclear', 'Not every run measured the same things', ', '.join(sorted({d if isinstance(d, str) else d[0] for d in different})))
-
-    def measure(self, rounds, table, sides=None, **slow):
-        """Adds rounds to a table of measurements. Every other one runs backwards, so that drift cancels out."""
-        start = len(next(iter(table.values())).runs['new', 0]) if table else 0
-        for r in range(start, start + rounds):
-            for side in list(sides or self.versions)[::-1 if r % 2 else 1]:
-                results = self.play_sizes(side, **slow)
-                for i, result in enumerate(results):
-                    for name, window in result['windows'].items():
-                        table.setdefault(name, verdicts.Measurement(window['kind'])).add(side, i, window)
-        return table
-
-    def judge(self, table, retried=False):
-        # Only the final look can use a median interval. Count the whole family, not just the noisy comparisons.
-        sizes, limits = self.scenario.sizes, self.scenario.limits
-        comparisons = 0
-        if retried and 'old' in self.versions:
-            comparisons = len(sizes) * sum(1 + m.scrolling for m in table.values())
-        return [v for name, m in table.items() for v in verdicts.judge(name, m, sizes, limits.get(name, {}), comparisons)]

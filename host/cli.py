@@ -2,7 +2,7 @@
 import argparse, json, os, shutil, sys, tempfile
 from pathlib import Path
 
-from . import scenarios
+from . import scenarios, sdk
 from .bench import bench
 from .check import check
 from .findings import Report, Stop
@@ -19,9 +19,10 @@ class Parser(argparse.ArgumentParser):
 
 
 def arguments(argv):
-    parser = Parser(prog='pi-extcheck', description='Checks what a Pi extension costs, on demand, in the real Pi terminal and without network access.',
+    parser = Parser(prog='pi-extcheck', description='Checks a Pi extension in the real terminal or SDK, without network access.',
                     epilog='Exit codes: 0 nothing found, 1 problems found, 2 inconclusive, 3 the check itself failed.')
     parser.add_argument('extension', help='extension file, package directory or npm:NAME')
+    parser.add_argument('--driver', choices=('pty', 'sdk'), default='pty', help='Pi terminal (default) or headless SDK scenarios in extcheck/sdk/')
     parser.add_argument('--against', metavar='OLD', help='compare with an older version instead of plain Pi')
     parser.add_argument('--call', metavar="'TOOL JSON'", help='also run this tool of the extension, in the sandbox. Subagents get a scripted model')
     parser.add_argument('--times', type=int, default=1, metavar='N', help='make N of these calls at once')
@@ -37,6 +38,8 @@ def arguments(argv):
     parser.add_argument('--json', action='store_true', help='print everything as JSON')
     parser.add_argument('--keep', action='store_true', help='keep the work directory')
     args = parser.parse_args(argv)
+    if args.driver == 'sdk' and (args.call or args.bench or args.watch or args.beside):
+        parser.error('--driver sdk cannot be combined with --call, --bench, --watch or --with')
     if args.pairs < 3:
         parser.error('--pairs must be at least 3')
     if sum(map(bool, (args.scenario, args.bench, args.call))) > 1:
@@ -52,24 +55,37 @@ def arguments(argv):
     return args
 
 
-def play_scenarios(args, sandbox, target, against, report, found):
-    played, skipped = {}, []
+def play_scenarios(args, sandbox, target, against, report, found, raw):
+    played, skipped, details = {}, [], {}
+    if args.driver == 'sdk':
+        details.update(driver='sdk', node=str(sandbox.pi.node), sdk=sandbox.pi.version, cli=str(sandbox.pi.cli),
+                       against=str(against.path) if against else None)
     beside = [find_extension(given, sandbox.pi) for given in args.beside]
     for name in args.scenario or found:
         try:
-            scenario = scenarios.read(sandbox, name, found[name], target, beside)
+            if args.driver == 'sdk':
+                scenario = sdk.read(sandbox, name, found[name])
+                details['nodeVersion'] = scenario.node_version
+            else:
+                scenario = scenarios.read(sandbox, name, found[name], target, beside)
         except Stop as stop:
-            level, title, *details = stop.args
-            report.add(level, f'{name}: {title}', *details)
+            level, title, *why = stop.args
+            report.add(level, f'{name}: {title}', *why)
             played[name] = None
             continue
         if scenario.slow and not args.scenario:
             skipped.append(name)
             continue
+        if args.driver == 'sdk':
+            raw[name] = []
+            played[name] = sdk.play(sandbox, scenario, target, against, report, args.pairs, args.prove, raw[name])
+            continue
         # An author may accept a cost for their own users, not for someone who checks the package.
         trusted = not args.extension.startswith('npm:')
         played[name] = scenarios.play(sandbox, scenario, target, against, report, args.pairs, args.prove, trusted)
-    return dict(scenarios=played, skipped=skipped)
+    if args.driver == 'sdk' and not played:
+        report.add('unclear', 'No SDK scenarios ran', 'Select a slow scenario with --scenario' if skipped else 'No SDK scenarios found')
+    return dict(details, scenarios=played, skipped=skipped)
 
 
 def run(args, sandbox, target, against, report, found):
@@ -81,17 +97,23 @@ def run(args, sandbox, target, against, report, found):
     try:
         if args.bench:
             details, raw = bench(sandbox, target, against, report, args.bench, args.pairs)
-        elif not args.scenario:
+        elif args.driver == 'pty' and not args.scenario:
             details, raw = check(sandbox, target, against, report, args.call)
     except Stop as stop:
         report.add(*stop.args)
-    return {**details, **play_scenarios(args, sandbox, target, against, report, [] if args.bench or args.call else found)}, raw
+    return {**details, **play_scenarios(args, sandbox, target, against, report, [] if args.bench or args.call else found, raw)}, raw
 
 
 def examine(args, pi, target, found):
     """Returns the report, its details and the raw results."""
-    against = find_extension(args.against, pi) if args.against else None
     report = Report()
+    try:
+        against = find_extension(args.against, pi) if args.against else None
+    except (CheckFailed, OSError, ValueError) as error:
+        if args.driver != 'sdk':
+            raise
+        report.add('unclear', f'Cannot compare with {args.against}', str(error))
+        against = None
     work = Path(tempfile.mkdtemp(prefix='pi-extcheck-', dir=os.environ.get('TMPDIR', '/var/tmp')))
     try:
         details, raw = run(args, Sandbox(pi, work, args.keep), target, against, report, found)
@@ -119,7 +141,7 @@ def prepare(argv):
     args = arguments(argv)
     pi = locate(args.pi)
     target = find_extension(args.extension, pi)
-    found = scenarios.discover(target, args.scenarios)
+    found = scenarios.discover(target, args.scenarios, args.driver)
     if unknown := [name for name in args.scenario or [] if name not in found]:
         raise CheckFailed(f"no scenario named {unknown[0]}. There is: {', '.join(found) or 'none'}")
     return args, pi, target, found
@@ -139,5 +161,5 @@ def main(argv):
     if args.json:
         print(json.dumps(dict(pi=pi.version, extension=str(target.path), findings=report.items, details=details, raw=raw), indent=1))
     else:
-        show(target, against, pi, report, details, plain_reference=not args.scenario)
+        show(target, against, pi, report, details, plain_reference=args.driver == 'pty' and not args.scenario)
     return report.exit_code()

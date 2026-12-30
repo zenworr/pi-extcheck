@@ -9,7 +9,7 @@ pi-extcheck ./my-package --against ./old      # compare with an earlier version
 pi-extcheck ./my-extension.ts --bench huge    # timing in a 4.1 GB session, a few minutes
 ```
 
-It starts the installed Pi in a real terminal with a scripted model and a synthetic session. It types, asks for replies, runs tools, streams, resizes, reloads three times and quits, then compares the result with plain Pi.
+By default it starts the installed Pi in a real terminal with a scripted model and a synthetic session. It types, asks for replies, runs tools, streams, resizes, reloads three times and quits, then compares the result with plain Pi. To exercise independent headless sessions instead, use the [SDK driver](#sdk-scenarios).
 
 ## Quick start
 
@@ -147,6 +147,40 @@ The report shows a nominal 95% interval for the median paired change using binom
 
 These intervals assume independent pairs with a common median. They aren't a guarantee about a whole suite or about individual pauses. Keep a `worstMs` budget for freezes. With 18 or more pairs, `--json` includes `runs[].typicals` in round order for non-typing comparisons; typing already reports the edit and scroll medians in `edits`.
 
+## SDK scenarios
+
+```sh
+pi-extcheck ./my-package --driver sdk --list
+pi-extcheck ./my-package --driver sdk --scenario peers --prove
+pi-extcheck ./my-package --driver sdk --scenario peers --against ./old --json
+```
+
+Put `NAME.ts` in `extcheck/sdk/`, or point `--scenarios DIR` directly at the directory containing the scenarios. This runs **only SDK scenarios**, with the SDK installed alongside the selected Pi CLI. No terminal, standard check, `--call`, `--bench`, `--with` or `--watch`. Each run gets a fresh Linux sandbox; all its roots share one Node process and project directory. `--list` only lists files. A missing SDK, no scenarios run or an incompatible comparison is not a pass.
+
+```ts
+import type { SDKScenario } from "pi-extcheck/sdk";
+
+const missing = { id: "missing-marker", root: "B", phase: "reply" };
+export default {
+  proofs: { remove: missing },
+  model: ({ root, tools }) => root === "B" && tools.some(tool => tool.name === "marker") ? "present" : "absent",
+  async run(t) {
+    const ext = t.target && await t.load("index.ts");
+    const b = await t.open("B", () => ({ extensionFactories: ext ? [ext.default] : [] }));
+    await t.measure("reply", () => b.prompt("Check the declared tools", "B1"));
+    const last = b.session.messages.at(-1);
+    if (last?.role !== "assistant" || last.stopReason !== "stop") return t.check(false, "incomplete reply");
+    t.assert(last.content.some(p => p.type === "text" && p.text === "present"), missing);
+  },
+} satisfies SDKScenario;
+```
+
+- Map `pi-extcheck/sdk` to [`sandbox/sdk.d.ts`](sandbox/sdk.d.ts) for editor support. See [peers](test/sdk/extcheck/sdk/peers.ts) for two roots, an abort, a stream and four proofs. `t.target` is the read-only version being tested. Load its entry relative to that path with `t.load`, not a relative import from the scenario. On removal `t.target` is null; keep the fixture runnable. Ordinary runs must load the target via `t.load` or Pi’s `additionalExtensionPaths`.
+- `t.open` creates an independent Pi runtime with an in-memory session, settings and scripted model. Supply options and extension factories per root. `model` receives the root name, prompt run ID, attempt number, session and actual provider signal when supplied. These correlate observations, not permissions: `root` identifies the receiving runtime and `run` tracks async origin, which a reused worker callback can retain from a previous prompt. Check the actual message and effect. A direct `ModelRuntime.streamSimple` reusing a live session ID can look like that session. Inspect messages and effects: a resolved `prompt` need not mean success. Use `await root.close()` to test shutdown; the worker closes remaining roots on exit.
+- Use `t.check` for prerequisites (inconclusive) and `t.assert` for witnessed contract violations (fail, even if cleanup later breaks). Before asserting a missing effect, witness completion. Before asserting a missed abort, witness the held request, cancellation and a healthy observer; `t.timer(ms)` waits on the external clock. Don't release a request as a substitute for observing its abort.
+- `t.measure(name, work, { delay: 0 })` schedules work on a separate controller **inside** the sandbox. It times from the scheduled start through observed completion, including stalls before Node accepts the request. Repeat a name for more samples. Scheduler lateness is reported separately. Use explicit `ms`, `growthMs` and `worstMs` budgets; there are no terminal frame defaults. A counting run establishes root, prompt, request and sample counts plus per-root fingerprints of ordered prompts, unique run IDs and per-run counts of each request kind. Keep those stable across paired timing rounds. Counts alone can't prove equivalent work; the scenario must also check outcomes on both versions.
+- `--prove` first needs a clean run where the expected assertions pass at the largest size. Each named intervention runs separately and must produce only the expected assertion ID, root and phase. A harness error, unrelated rejection or timeout invalidates the proof. The checker handles `remove` and `stall: { window: "reply" }` (requires explicit `worstMs`). For custom proofs branch on `t.proof` and call `t.injected()` only when you observe the intervention taking effect.
+
 ## Benchmarks
 
 `--bench normal`, `big` (583 MB) or `huge` (4.1 GB, needs 8 GB of free memory) measures startup, typing, replies, tools, CPU time and memory. Every round also runs the comparison twice, to show how much identical runs differ. It reports a slowdown only if the rounds agree and the difference is larger than that noise. If the noise is too high to tell, it runs more rounds once and then says so.
@@ -166,7 +200,7 @@ The extension runs without network access, in its own process and mount namespac
 
 ## What it doesn't cover
 
-Skills, MCP servers and Pi without its terminal, including subagents that run as separate `pi -p` processes. Real logins, browsers and remote hosts. Time itself: something that happens once an hour needs a setting that makes it happen sooner.
+Skills, live MCP servers and subagents that run as separate `pi -p` processes. Real logins, browsers and remote hosts. Time itself: something that happens once an hour needs a setting that makes it happen sooner.
 
 ## Requirements
 
@@ -178,7 +212,7 @@ Other Pi versions get a note in the report. The checker counts by patching Pi's 
 
 `pi-extcheck` reads the arguments. `host/` runs outside the sandbox: it plans the runs and judges the results. `sandbox/` runs inside: `driver.py` owns the terminal and the clock, `stage.py` does what a scenario asks for, and `probe.ts` is loaded into Pi. They exchange `spec.json` and `result.json`, described in [`host/sandbox.py`](host/sandbox.py). A new rule of the standard check is one function in [`host/check.py`](host/check.py).
 
-`test/logic.py` tests the rules with made-up results, in under a second. `test/run.py` runs the checker on small extensions with a known result, on a few package layouts, on example scenarios, and on scenarios that are broken in different ways. It takes about 40 seconds with 24 threads and a few minutes with 8. `test/run.py NAME...` runs only some of them. Some findings depend on time, so a test that fails is repeated alone, and the output says so.
+`python3 test/sdk.py` exercises the SDK driver and its negative controls. `test/logic.py` tests the rules with made-up results, in under a second. `test/run.py` runs the checker on small extensions with a known result, on a few package layouts, on example scenarios, and on scenarios that are broken in different ways. It takes about 40 seconds with 24 threads and a few minutes with 8. `test/run.py NAME...` runs only some of them. Some findings depend on time, so a test that fails is repeated alone, and the output says so.
 
 ## License
 

@@ -64,8 +64,8 @@ export function createModel(problem: (text: string) => void) {
       signal(name) { barriers.get(name).open.resolve(); },
     } satisfies Partial<Tools>,
 
-    async answer(model: Scenario["model"], request: ModelRequest, t: Tools): Promise<Answer> {
-      const { session, kind } = request, key = `${kind} ${session}`, turn = (turns.get(key) ?? 0) + 1;
+    async answer(model: Scenario["model"], request: ModelRequest, t: Tools, channel = request.session): Promise<Answer> {
+      const { session, kind } = request, key = `${kind} ${channel}`, turn = (turns.get(key) ?? 0) + 1;
       turns.set(key, turn);
       const result = await model(Object.assign(request, { agent: kind === "agent", sessionId: session, turn }), t);
       const replies = (Array.isArray(result) ? result : [result]).map((r): Reply => typeof r === "string" ? { text: r } : r);
@@ -76,7 +76,7 @@ export function createModel(problem: (text: string) => void) {
         open(reply) {
           const stream = streams.get(first.stream);
           reply.cancelled = () => streams.delete(first.stream);
-          if (kind !== "other") openReplies.set(session, reply);
+          if (kind !== "other") openReplies.set(channel, reply);
           stream.resolve(reply);
         },
       };

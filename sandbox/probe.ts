@@ -6,7 +6,7 @@ import net from "node:net";
 import path from "node:path";
 import * as Pi from "@earendil-works/pi-coding-agent";
 import { type Counters, createCounters, unsupported } from "./counters.ts";
-import { createProvider, DIRECT, type Kind, type Script } from "./provider.ts";
+import { createProvider, markDirectRequests, type Kind, type Script } from "./provider.ts";
 
 const spec = JSON.parse(fs.readFileSync(process.env.XC_SPEC!, "utf8")); // Described in host/sandbox.py
 
@@ -114,11 +114,7 @@ async function start() {
         return work;
       };
     });
-    for (const method of ["stream", "streamSimple", "complete"]) {
-      const original = ModelRegistry.prototype[method];
-      if (!original) throw unsupported(`ModelRegistry.${method} is missing`);
-      ModelRegistry.prototype[method] = function (model: any, context: any, options: any) { return original.call(this, model, context, { ...options, [DIRECT]: true }); };
-    }
+    markDirectRequests(ModelRegistry.prototype);
     observeExtensions(ExtensionRunner.prototype);
   }
 

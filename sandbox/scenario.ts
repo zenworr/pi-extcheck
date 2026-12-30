@@ -49,7 +49,7 @@ function driverRequests(send: Host["send"]) {
 }
 
 /** What a scenario started and didn't wait for would be missing in the result, and so would its errors. */
-function pendingOperations(problem: (text: string) => void) {
+export function pendingOperations(problem: (text: string) => void) {
   const pending = new Map<Promise<unknown>, string>();
   function track<A extends unknown[], R>(name: string, work: (...args: A) => Promise<R>) {
     return (...args: A) => {

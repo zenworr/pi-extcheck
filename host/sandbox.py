@@ -3,6 +3,7 @@
 spec.json, from here to driver.py and the probe:
   mode         check: the standard check. preview: only two replies. bench: typical times. launch: time to the first screen.
                scenario: play one. describe: read a scenario. session: run a scenario's session script
+  driver       pty (default), or sdk for describe and scenario. proof: named SDK intervention. stall: {window, ms}.
   count        patch Pi to count work. It makes Pi slower, so runs that measure time don't
   prime        save what was compiled, for the launches after this one
   gate         preview: a pipe. Pi waits for a byte before it loads the extension
@@ -24,6 +25,7 @@ result.json, from driver.py. Every field is always there:
   windows      scenario: each measurement (freezeInjected marks a --prove stall). outside: work beside them. after: work afterwards. keysMissed: --prove worked
   description  describe: the scenario without its functions
   quit         seconds
+  SDK only     counts per root, workload fingerprints, witnessed assertion identities, violations, injected, nodeVersion.
 """
 import contextlib, copy, hashlib, itertools, json, os, re, shutil, signal, subprocess, sys, threading
 from pathlib import Path
@@ -36,7 +38,7 @@ SLOTS = threading.BoundedSemaphore(max(2, (os.cpu_count() or 2) * 3 // 4))
 INSIDE = Path(__file__).resolve().parents[1] / 'sandbox'
 # Unix socket paths are limited to 108 bytes. /tmp is private to the sandbox.
 COMPILED = ('jiti', 'node-compile-cache')
-DEFAULTS = dict(count=False, prime=False, gate=None, socket='/tmp/xc.sock', call=None, scenario=None, size=0, timeout=300, swallowKeys=None, slowFrames={}, freezeOnce={},
+DEFAULTS = dict(driver='pty', proof=None, stall=None, count=False, prime=False, gate=None, socket='/tmp/xc.sock', call=None, scenario=None, size=0, timeout=300, swallowKeys=None, slowFrames={}, freezeOnce={},
                 script=None, settings={}, flags={}, env={}, builtin=[], model='bench', trust='deny', contextFiles=False, files={}, parts=1, starting=False)
 
 
@@ -128,7 +130,8 @@ class Sandbox:
         finally:
             if not self.keep:
                 shutil.rmtree(room, ignore_errors=True)
-        require_loaded(result, extensions, companions)
+        if spec['driver'] != 'sdk':
+            require_loaded(result, extensions, companions)
         return result
 
     def launch(self, room, copies, shown, writable, limit):

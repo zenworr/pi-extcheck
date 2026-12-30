@@ -433,7 +433,12 @@ def main():
     os.environ['HOME'] = f'{os.getcwd()}/home'
     result = dict(failed=None, reached='startup', exhausted=False, problems=[], errors=[], inventory={}, phases={}, metrics={},
                   windows={}, outside=[], after=None, description=None, keysMissed=False, quit=None)
-    if spec['mode'] == 'session':
+    if spec.get('driver') == 'sdk':
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import sdk
+        create_home(spec, os.environ['HOME'] + '/agent', [])
+        sdk.play(spec, result, environment(spec))
+    elif spec['mode'] == 'session':
         result['failed'] = generate_session(spec)
     else:
         t = Terminal(spec)

@@ -1,6 +1,5 @@
 // The model provider. A script decides what each request gets. Nothing leaves the machine.
 import { calculateCost, createAssistantMessageEventStream, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemPrompt, getCurrentTools, ToolCallArgumentsStream } from "@earendil-works/pi-ai";
-import type { Counters } from "./counters.ts";
 import type { Envelope, Piece } from "./types.d.ts";
 
 /** Whose request it is: the session on the screen, a subagent, or none, such as a summary or an extension's own question. */
@@ -14,7 +13,7 @@ export interface Script {
   /** Messages from the driver that only this script understands. */
   commands: Record<string, (message: any) => unknown>;
   models?: object[];
-  answer(request: ModelRequest): Answer | Promise<Answer>;
+  answer(request: ModelRequest, signal?: AbortSignal): Answer | Promise<Answer>;
   failed(error: unknown): void;
   /** A main request, as the extensions' hooks left it. */
   sent?(payload: any): void;
@@ -32,7 +31,18 @@ export interface Script {
 
 const TOKENS = { min: 4, max: 4 };
 /** Marks requests that extensions make themselves. No session handles their events. */
-export const DIRECT = Symbol.for("pi-extcheck direct");
+const DIRECT = Symbol.for("pi-extcheck direct");
+
+/** A direct request may borrow a session's routing ID. It still has no session processing its reply. */
+export function markDirectRequests(registry: any, methods = ["stream", "streamSimple", "complete"]) {
+  for (const method of methods) {
+    const original = registry[method];
+    if (!original) throw Error(`unsupported Pi version: ModelRegistry.${method} is missing`);
+    registry[method] = function (model: any, context: any, options: any) {
+      return original.call(this, model, context, { ...options, [DIRECT]: true });
+    };
+  }
+}
 
 function withUsage(message: any, model: any, given?: Envelope["usage"]) {
   if (!given) return message;
@@ -42,7 +52,9 @@ function withUsage(message: any, model: any, given?: Envelope["usage"]) {
   return { ...message, usage };
 }
 
-export function createProvider(script: Script, counters: Counters, kindOf: (session: string) => Kind) {
+type ProviderScript = Pick<Script, "answer" | "models" | "sent" | "failed"> & { cacheRetention?: "none" };
+
+export function createProvider(script: ProviderScript, counters: { row: { requests: number } }, kindOf: (session: string) => Kind) {
   const options = { tokenSize: TOKENS, models: (script.models ?? [{}]).map((m: any) => ({ id: "bench", contextWindow: 1_000_000, ...m })) };
   const fast = fauxProvider(options), slow = fauxProvider({ ...options, tokensPerSecond: 100 });
   const blank = (model: any) => ({ ...fauxAssistantMessage(""), content: [], api: model.api, provider: model.provider, model: model.id });
@@ -58,7 +70,7 @@ export function createProvider(script: Script, counters: Counters, kindOf: (sess
     const thinking = Promise.resolve(script.answer({ session, kind, model: { provider: model.provider, id: model.id }, messages: context.messages, payload,
       get systemPrompt() { return context.systemPrompt ?? getCurrentSystemPrompt(context.messages); },
       get tools() { return context.tools ?? getCurrentTools(context.messages); },
-    }));
+    }, signal));
     const answer = signal?.aborted ? undefined : await Promise.race([thinking, cancelled]);
     if (!answer) {
       thinking.catch(script.failed);
@@ -74,7 +86,9 @@ export function createProvider(script: Script, counters: Counters, kindOf: (sess
     }
     const faux = answer.slowly ? slow : fast;
     faux.setResponses([answer.message]);
-    for await (const event of (faux.provider as any)[method](model, context, { ...options, onPayload: undefined, onResponse: undefined })) {
+    const streamOptions = { ...options, onPayload: undefined, onResponse: undefined };
+    if (script.cacheRetention) streamOptions.cacheRetention = script.cacheRetention;
+    for await (const event of (faux.provider as any)[method](model, context, streamOptions)) {
       for (const end of ["message", "error"]) if (event[end]) event[end] = withUsage(event[end], model, answer.usage);
       events.push(event);
     }

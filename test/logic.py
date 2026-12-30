@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from host import check, verdicts
+from host import check, cli, sdk, verdicts
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'sandbox'))
 from screen import Screen
 from host.bench import check_round, compare
@@ -587,6 +587,146 @@ class ScenarioRules(unittest.TestCase):
         self.assertEqual(self.prove(unrelated)['unclear'], ['Not noticed: the keys in "x" do nothing'], 'it failed for another reason')
         breaks = lambda side, index, options: attentive(side, index, options) | (dict(failed='did not quit') if options.get('slowFrames') else {})
         self.assertEqual(sorted(self.prove(breaks)), ['note', 'unclear'], 'our own sabotage is no fault of the extension')
+
+
+class SDKRules(unittest.TestCase):
+    contract = dict(id='wrong-binding', root='A', phase='job')
+    limit = dict(worstMs=75, why='peer stays responsive')
+
+    def run_sdk(self, answer, old=False, proving=False, **about):
+        """Use the CLI orchestration with a fresh project per SDK run but a scripted sandbox."""
+        self.calls, self.raw, self.report = [], [], Report()
+        sizes = about.get('sizes', [1])
+        description = dict(sizes=sizes, files=[{'project/size': str(n)} for n in sizes]) | about
+        def run(mode, session, extensions=(), **options):
+            self.assertEqual(options['driver'], 'sdk')
+            if mode == 'describe':
+                return result(description=description, nodeVersion='v24')
+            self.assertEqual(mode, 'scenario')
+            self.assertEqual(options['files']['project/size'], str(options['size']))
+            side = extensions[0].path.name if extensions else None
+            self.calls.append((side, options['size'], options['count'], options['proof']))
+            return self.observed() | answer(side, options)
+        with tempfile.TemporaryDirectory() as work, redirect_stderr(StringIO()):
+            sandbox = Mock(run=run, work=Path(work), keep=False)
+            scenario = sdk.read(sandbox, 's', Path('s.ts'))
+            self.summary = sdk.play(sandbox, scenario, target(), target('old') if old else None, self.report, 3, proving, self.raw)
+        return self.report.exit_code()
+
+    def observed(self, ms=3, **changes):
+        window = dict(kind='sdk', samples=[ms], longest=[ms], lateness=[.2])
+        return result(windows=dict(peer=window), injected=False, violations=[], counts=dict(A=dict(runs=1, attempts=2)),
+                      witnessed=[self.contract], workload='root then agent') | changes
+
+    def test_driver_and_options(self):
+        self.assertEqual(cli.arguments(['.']).driver, 'pty')
+        self.assertEqual(cli.arguments(['.', '--driver', 'sdk']).driver, 'sdk')
+        for option in (['--bench', 'big'], ['--watch'], ['--call', 'a'], ['--with', 'b']):
+            with self.assertRaises(CheckFailed):
+                cli.arguments(['.', '--driver', 'sdk', *option])
+        good = dict(sizes=[1], proofs=dict(stall=dict(window='peer')), limits=dict(peer=self.limit))
+        self.assertEqual(sdk.mistakes(good), [])
+        for bad in (dict(sizes=[False]), dict(timeout=0), dict(limits={}), dict(limits=dict(peer=dict(self.limit, worstMs='x'))),
+                    dict(proofs=dict(remove=dict(id='x'))), dict(files=[{'project/../file': ''}]), dict(limits=dict(peer=dict(ms=4, why='x')))):
+            self.assertTrue(sdk.mistakes(good | bad), bad)
+
+    def test_external_peaks_are_not_keys_or_frame_budgets(self):
+        measured = verdicts.Measurement('sdk')
+        for i, time in enumerate([20, 750]):
+            measured.add('new', i, self.observed(time)['windows']['peer'])
+        self.assertFalse(measured.has_keys)
+        self.assertEqual(verdicts.judge('peer', measured, [1, 2], {}), [])
+        rules = verdicts.judge('peer', measured, [1, 2], dict(self.limit, growthMs=30, ms=500))
+        self.assertCountEqual([v.rule for v in rules if v.level == 'fail'], ['ms', 'growthMs', 'worstMs'])
+        step = verdicts.Measurement('step')
+        step.add('new', 0, dict(samples=[5], longest=[2]))
+        self.assertFalse(step.has_keys)
+        step.add('new', 0, dict(samples=[5], longest=[2], hasKeys=True))
+        self.assertTrue(step.has_keys)
+
+    def test_serial_sizes_paired_rounds_and_counts(self):
+        def answer(side, options):
+            return self.observed(900 if options['count'] else 3 if side == 'old' else 10)
+        self.assertEqual(self.run_sdk(answer, old=True, sizes=[1, 3], grows='workers'), 1)
+        self.assertIn('old version', str(self.report.items))
+        self.assertEqual(self.calls[:4], [(s, i, True, None) for s in ('new', 'old') for i in [1, 3]])
+        self.assertEqual(self.calls[4:], [(s, i, False, None) for s in ('new', 'old', 'old', 'new', 'new', 'old') for i in [1, 3]])
+        runs = self.summary['measured']['peer']['runs']
+        self.assertEqual([(r['typical'], r['worst'], r['schedulerLatenessMs']) for r in runs], [(n, n, .2) for n in [10, 10, 3, 3]])
+
+    def test_bad_reference_cannot_suppress_candidate_contract_or_budget(self):
+        for old in (dict(violations=[self.contract]), dict(failed='cannot import'), dict(counts={}), dict(windows={}), dict(workload='only root'), dict(witnessed=[])):
+            def answer(side, options):
+                if side == 'old':
+                    return old
+                return {} if options['count'] else dict(violations=[self.contract], failed='cleanup')
+            self.assertEqual(self.run_sdk(answer, old=True), 1)
+            self.assertTrue(self.report.has('unclear'))
+            self.assertIn('wrong-binding', str(self.report.items))
+            self.assertIn('cleanup', str(self.report.items))
+        # Lose the reference mid-pair. No old values can participate, but every candidate value still counts.
+        def broken(side, options):
+            if side == 'old' and len(self.calls) == 5:
+                return dict(failed='timeout')
+            return self.observed(200)
+        self.assertEqual(self.run_sdk(broken, old=True, limits=dict(peer=self.limit)), 1)
+        self.assertEqual([r['version'] for r in self.summary['measured']['peer']['runs']], ['new'])
+        self.assertEqual(self.summary['rounds'], 3)
+
+    def test_proof_request_without_proofs_keeps_timings_but_does_not_pass(self):
+        self.assertEqual(self.run_sdk(lambda *_: {}, proving=True), 2)
+        self.assertEqual(self.summary['rounds'], 3)
+        self.assertIn('No SDK proofs declared', str(self.report.items))
+
+    def test_incomplete_positive_control_does_not_prove_or_pass(self):
+        for broken in (dict(problems=[dict(text='no overlap')]), dict(errors=['uncaught']), dict(failed='deadline'), dict(exhausted=True),
+                       dict(windows={}), dict(counts=dict(A=dict(runs=1, attempts=3)))):
+            def answer(side, options):
+                return {} if options['count'] else broken
+            self.assertEqual(self.run_sdk(answer, proving=True, proofs=dict(remove=self.contract)), 2, broken)
+            self.assertFalse(any(proof for *_, proof in self.calls))
+
+    def test_named_proofs_need_clean_exact_evidence(self):
+        for change in ({}, dict(injected=False), dict(failed='timeout'), dict(exhausted=True), dict(errors=['late']),
+                       dict(problems=[dict(text='bad overlap')]), dict(violations=[]), dict(violations=[dict(self.contract, root='B')]),
+                       dict(violations=[self.contract, dict(self.contract, phase='later')]), dict(violations=[dict(self.contract, id='other')])):
+            def answer(side, options):
+                if options['proof']:
+                    return dict(injected=True, violations=[self.contract]) | change
+                return {}
+            code = self.run_sdk(answer, proving=True, proofs=dict(remove=self.contract, custom=self.contract))
+            self.assertEqual(code, 2 if change else 0, change)
+            self.assertEqual(self.summary['proofs'], dict(remove=not change, custom=not change))
+            self.assertEqual(self.calls[-2:], [(None, 1, False, 'remove'), ('new', 1, False, 'custom')])
+
+    def test_proof_must_also_pass_at_the_control_size(self):
+        def answer(side, options):
+            if options['proof']:
+                return dict(injected=True, violations=[self.contract])
+            # Same assertion on the small workload and in timed runs is insufficient.
+            if options['count'] and options['size'] == 3:
+                return dict(witnessed=[dict(self.contract, root='B')])
+            return {}
+        self.assertEqual(self.run_sdk(answer, proving=True, sizes=[1, 3], grows='workers', proofs=dict(swap=self.contract)), 2)
+        self.assertFalse(self.summary['proofs']['swap'])
+        self.assertIn('Positive control did not pass wrong-binding', str(self.report.items))
+
+    def test_stall_requires_the_named_external_peak(self):
+        for broken in ({}, dict(injected=False), dict(violations=[self.contract]), dict(counts={}), dict(errors=['cleanup']),
+                       dict(windows=dict(peer=dict(kind='sdk', samples=[150], longest=[1], lateness=[.1], injectedMs=150))),
+                       dict(windows=dict(peer=dict(kind='sdk', samples=[150], longest=[150], lateness=[.1], injectedMs=10)))):
+            def answer(side, options):
+                if not options['proof']:
+                    return {}
+                self.assertEqual(options['stall']['window'], 'peer')
+                self.assertGreater(options['stall']['ms'], 75)
+                injected = self.observed(150, injected=True)
+                injected['windows']['peer']['injectedMs'] = 150
+                return injected | broken
+            code = self.run_sdk(answer, proving=True, limits=dict(peer=self.limit), proofs=dict(stall=dict(window='peer')))
+            self.assertEqual(code, 2 if broken else 0, broken)
+            self.assertEqual(self.summary['proofs']['stall'], not broken)
+            self.assertEqual(self.summary['measured']['peer']['runs'][0]['worst'], 3)
 
 
 class Benchmark(unittest.TestCase):
