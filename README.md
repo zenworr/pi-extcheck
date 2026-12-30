@@ -65,10 +65,13 @@ The standard check can't know how to open your viewer or start your 50 agents. A
 
 ```sh
 pi-extcheck ./my-list                              # standard check, then all scenarios
+pi-extcheck ./my-list --standard-only              # no scenario discovery or execution
 pi-extcheck ./my-list --scenario scroll            # only this one
 pi-extcheck ./my-list --scenario scroll --prove    # and show that it notices breakage
 pi-extcheck ./my-list --against ./old              # the same scenario drives both versions
 ```
+
+For split CI jobs, run `--standard-only` once, then give each scenario job one or more `--scenario NAME` arguments. Those jobs skip the standard check. Add `--prove` to the scenario jobs, not the standard check.
 
 ```ts
 import type { Scenario } from "pi-extcheck";

@@ -589,6 +589,21 @@ class ScenarioRules(unittest.TestCase):
         self.assertEqual(sorted(self.prove(breaks)), ['note', 'unclear'], 'our own sabotage is no fault of the extension')
 
 
+class StandardOnly(unittest.TestCase):
+    def test_selection(self):
+        with patch('host.cli.scenarios.discover') as discover:
+            for extra in ([], ['--watch'], ['--against', 'old', '--json']):
+                args = cli.arguments(['.', '--standard-only', *extra])
+                self.assertEqual(cli.selected_scenarios(args, target()), {})
+            discover.assert_not_called()
+            cli.selected_scenarios(cli.arguments(['.']), target())
+            discover.assert_called_once()
+        for extra in (['--driver', 'sdk'], ['--scenario', 'x'], ['--scenarios', '.'], ['--prove'], ['--list'],
+                      ['--with', 'x'], ['--bench', 'normal'], ['--call', 'x']):
+            with self.assertRaises(CheckFailed, msg=str(extra)):
+                cli.arguments(['.', '--standard-only', *extra])
+
+
 class SDKRules(unittest.TestCase):
     contract = dict(id='wrong-binding', root='A', phase='job')
     limit = dict(worstMs=75, why='peer stays responsive')

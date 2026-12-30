@@ -26,6 +26,7 @@ def arguments(argv):
     parser.add_argument('--against', metavar='OLD', help='compare with an older version instead of plain Pi')
     parser.add_argument('--call', metavar="'TOOL JSON'", help='also run this tool of the extension, in the sandbox. Subagents get a scripted model')
     parser.add_argument('--times', type=int, default=1, metavar='N', help='make N of these calls at once')
+    parser.add_argument('--standard-only', action='store_true', help='run only the standard terminal check, without discovering scenarios')
     parser.add_argument('--scenario', metavar='NAME', action='append', help="run only this scenario from the extension's extcheck/ directory. Can be repeated")
     parser.add_argument('--scenarios', metavar='DIR', help='take the scenarios from another directory')
     parser.add_argument('--with', dest='beside', metavar='EXTENSION', action='append', default=[], help='load this extension too in scenarios. Can be repeated')
@@ -38,6 +39,9 @@ def arguments(argv):
     parser.add_argument('--json', action='store_true', help='print everything as JSON')
     parser.add_argument('--keep', action='store_true', help='keep the work directory')
     args = parser.parse_args(argv)
+    if args.standard_only and (args.driver != 'pty' or args.scenario or args.scenarios is not None or args.list or args.prove
+                               or args.bench or args.call is not None or args.beside):
+        parser.error('--standard-only cannot be combined with SDK, scenario, benchmark or tool checks')
     if args.driver == 'sdk' and (args.call or args.bench or args.watch or args.beside):
         parser.error('--driver sdk cannot be combined with --call, --bench, --watch or --with')
     if args.pairs < 3:
@@ -125,12 +129,16 @@ def examine(args, pi, target, found):
     return against, report, details, raw
 
 
+def selected_scenarios(args, target):
+    return {} if args.standard_only else scenarios.discover(target, args.scenarios, args.driver)
+
+
 def keep_watching(args, pi):
     against = find_extension(args.against, pi) if args.against else None
 
     def whole(sandbox, target):
         report = Report()
-        details, _ = run(args, sandbox, target, against, report, scenarios.discover(target, args.scenarios))
+        details, _ = run(args, sandbox, target, against, report, selected_scenarios(args, target))
         return lambda: show(target, against, pi, report, details, plain_reference=not args.scenario)
     with tempfile.TemporaryDirectory(prefix='pi-extcheck-', dir=os.environ.get('TMPDIR', '/var/tmp'), ignore_cleanup_errors=True) as work:
         watch(Sandbox(pi, Path(work)), args.extension, whole)
@@ -141,7 +149,7 @@ def prepare(argv):
     args = arguments(argv)
     pi = locate(args.pi)
     target = find_extension(args.extension, pi)
-    found = scenarios.discover(target, args.scenarios, args.driver)
+    found = selected_scenarios(args, target)
     if unknown := [name for name in args.scenario or [] if name not in found]:
         raise CheckFailed(f"no scenario named {unknown[0]}. There is: {', '.join(found) or 'none'}")
     return args, pi, target, found

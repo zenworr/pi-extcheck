@@ -157,6 +157,14 @@ def absent(d, check):
 
 
 @group
+def standard_only(d, check):
+    files(d, package_json=MODULE, index_js=(EXTENSIONS / 'boundary.ts').read_text())
+    (d / 'extcheck').mkdir()
+    (d / 'extcheck/broken.ts').write_text('throw Error("scenario must not run");')
+    check(1, 'after every reply', d, '--standard-only', never='scenario must not run', findings=1)
+
+
+@group
 def against(d, check):
     """Problems the old version already had aren't regressions, even if they moved."""
     for name in ('walk', 'boundary', 'throws', 'usage'):
